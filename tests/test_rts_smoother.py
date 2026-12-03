@@ -200,8 +200,8 @@ def test_sampler_float32_conditional_covariance_small_Q():
 
 def test_sampler_float32_large_Q_finite():
     # two scalar bins, F = 0, P_f = 1 and Q = 2e38 in float32: the filter's covariances are finite, and so must
-    # the draws be (Q_e + Q_e' overflows; the code mirrors the lower triangle instead). With initial variance
-    # 2e38 as well, P_c = P_f[0] is about 2e38 too, so P_c + P_c' overflows
+    # the draws be (Q_e + Q_e' overflows; the code keeps the diagonal as computed). With initial variance 2e38 as
+    # well, P_c = P_f[0] is about 2e38 too, so P_c + P_c' overflows
     k, K, F = torch.zeros(1, 2, 1), torch.tensor([0.0, 1.0]).reshape(1, 2, 1, 1), torch.zeros(1, 1)
     for Q_0 in 1.0, 2e38:
         m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2e38]), torch.zeros(1),
@@ -215,8 +215,8 @@ def test_sampler_float32_large_Q_finite():
 def test_sampler_float32_tiny_conditional_variance():
     # two scalar bins, no observations, F = 4096, initial variance 2^-126 and Q = 2^-125 in float32 (all normal
     # numbers): P_f[0] = 2^-126, P_p[1] = 2^-102 (1 + 2^-23), and the conditional variance of z_0 given z_1 is
-    # about 2^-149, the smallest subnormal. 0.5 P_c + 0.5 P_c' rounds it to 0 and the factorization raises; the
-    # draws must be finite
+    # about 2^-149, the smallest subnormal. 0.5 P_c + 0.5 P_c' rounds it to 0 and the factorization raises (the
+    # code keeps the diagonal as computed); the draws must be finite
     k, K, F = torch.zeros(1, 2, 1), torch.zeros(1, 2, 1, 1), torch.tensor([[4096.0]])
     m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2.0 ** -125]), torch.zeros(1),
                                                    torch.tensor([2.0 ** -126]))
@@ -224,6 +224,46 @@ def test_sampler_float32_tiny_conditional_variance():
     torch.manual_seed(SEED)
     z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=4)[-1]
     assert torch.isfinite(z_s).all()
+
+
+def test_sampler_float32_large_off_diagonal_finite():
+    # hand-built float32 moments with F = 0 and a correlated P_f[0] whose off-diagonal 2e38 exceeds half the float32
+    # maximum: P_c = P_f[0], so its off-diagonal pair must be averaged without adding the two entries first
+    P_f = torch.stack([torch.tensor([[3e38, 2e38], [2e38, 3e38]]), torch.eye(2)])[None]
+    P_p, m = torch.eye(2).expand(1, 2, 2, 2), torch.zeros(1, 2, 2)
+    torch.manual_seed(SEED)
+    z_s = rts_smoother(m, P_p, m, P_f, torch.zeros(2, 2), n_samples=4)[-1]
+    assert torch.isfinite(z_s).all()
+
+
+def test_sampler_float32_ill_conditioned_2d():
+    # Codex 192136, float32: two bins, Q_0 = I, no information vector, F = [[0.7, 0.3], [0.5, 0.8]],
+    # Q = diag(2^-20, 0.35), K_0 = 100 v v' with v = (12, 5) and K_1 = I; alone and batched with a well-conditioned
+    # trial (K_0 = I). Cov(z_0 | z_1, y) has eigenvalues 1.6e-6 and 0.29. The computed P_c factorizes when its
+    # off-diagonal pair is averaged (smallest eigenvalue 1.57e-6) but not when the lower entry is copied (-2.4e-6).
+    # Read back from the draws as in the small-Q test, P_c must be within 10% of the float64 reference P_ref in
+    # P_ref's own metric: the largest |eigenvalue of P_ref^-1 P_c - 1| is 0.026 alone, 0.015 and 0.004 batched
+    v = torch.tensor([12.0, 5.0], dtype=F64)
+    F, Q_diag = torch.tensor([[0.7, 0.3], [0.5, 0.8]]), torch.tensor([2.0 ** -20, 0.35])
+    K_bad = torch.stack([100 * torch.outer(v, v), torch.eye(2, dtype=F64)]).float()
+    for K in K_bad[None], torch.stack([K_bad, torch.eye(2).expand(2, 2, 2)]):
+        n_trials, S = K.shape[0], 16
+        m_f, P_f, m_p, P_p = kalman_information_filter(torch.zeros(n_trials, 2, 2), K, F, Q_diag, torch.zeros(2),
+                                                       torch.ones(2))
+        torch.manual_seed(SEED)
+        z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=S)[-1].double()
+        assert torch.isfinite(z_s).all()
+        torch.manual_seed(SEED)
+        w_0 = [torch.randn((S, n_trials, 2)) for _ in range(2)][1].double()
+        # J_00 = Q_0^-1 + K_0 + F' Q^-1 F with Q_0 = I, and E[z_0 | z_1, y] = J_00^-1 F' Q^-1 z_1
+        FtQi = F.double().T / Q_diag.double()
+        P_ref = torch.linalg.inv(torch.eye(2, dtype=F64) + K[:, 0].double() + FtQi @ F.double())
+        noise = z_s[:, :, 0] - (P_ref @ (z_s[:, :, 1] @ FtQi.T)[..., None])[..., 0]
+        L_t = torch.linalg.lstsq(w_0.transpose(0, 1), noise.transpose(0, 1)).solution
+        L_ref = torch.linalg.cholesky(P_ref)
+        W = torch.linalg.solve_triangular(L_ref, torch.linalg.solve_triangular(L_ref, L_t.mT @ L_t, upper=False).mT,
+                                          upper=False)
+        assert (torch.linalg.eigvalsh(W) - 1).abs().max() < 0.1, n_trials
 
 
 def test_sampler_float32_shapes():

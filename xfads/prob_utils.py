@@ -68,6 +68,7 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
 
     if n_samples:
         z_s = [None] * n_time_bins
+        eye = torch.eye(n_latents, device=device, dtype=torch.bool)
         w_T = torch.randn((n_samples, n_trials, n_latents), device=m_p.device, dtype=m_p.dtype)
         z_s[-1] = m_s[-1] + bmv(torch.linalg.cholesky(P_s[-1]), w_T)
 
@@ -91,28 +92,37 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
             # For the exact gain G P_p = P_f F', so G F P_f = P_f F' G' = G P_p G' and the expansion
             # P_f - G F P_f - P_f F' G' + G (F P_f F' + Q_e) G' equals P_f - G P_p G'. When Q is small next to
             # F P_f F' (the term the filter adds it to), z_{t+1} can nearly fix z_t: when F is invertible,
-            # P_c <= F^-1 Q F^-T, so |P_c| <= |Q| / sigma_min(F)^2 (spectral norm); along a null direction of F
-            # (F = diag(1, 0)) z_{t+1} says nothing and P_c stays of the order of P_f. Where P_c is small next
-            # to P_f, the subtraction cancels. The Joseph form does not: its terms are positive
-            # semidefinite when Q is, and an error E in G changes it by E P_p E' only (no first-order term).
-            # Its float32 limits: P_p holds Q only to about eps |F P_f F'|, so the relative error of P_c still
-            # grows as eps |F P_f F'| / |Q|. When Q is tiny, rounding can make Q_e indefinite (F = P_f = I_2,
-            # Q with diagonal 2^-25 and off-diagonal 2^-26); when Q is below about eps |F P_f F'| it is lost
-            # from P_p (scalar F = 16, P_f = 1, Q = 120 eps: P_p rounds to 256). The factorization then raises,
-            # as in both examples, or succeeds with a badly wrong variance (scalar F = 0.99, P_f = 1,
+            # P_c <= F^-1 Q F^-T, so |P_c| <= |Q| / sigma_min(F)^2 (spectral norm). When F is singular there is
+            # no such bound: along its null space z_{t+1} informs z_t only through the correlations in P_f, so
+            # P_c can stay of the order of P_f (F = diag(1, 0), P_f = I, Q = q I: P_c = diag(q / (1 + q), 1)).
+            # Where P_c is small next to P_f, the subtraction cancels. The Joseph form does not: its terms are
+            # positive semidefinite when Q is, and an error E in G changes it by E P_p E' only (no first-order
+            # term). Its float32 limits: P_p holds each entry of Q only to about eps times the matching entry of
+            # F P_f F', so the relative error of P_c still grows as eps |F P_f F'| / |Q|. Q_e adds no second
+            # rounding where an entry of Q is at most the matching entry of F P_f F' or is 0: the two entries
+            # of P_p and F P_f F' are then within a factor of 2, and the subtraction is exact (Sterbenz);
+            # elsewhere it adds one rounding, at most eps/2 relative to the entry (scalar F = 1, P_f = 0.38,
+            # Q = 1.8: -8.9e-8 from the addition, -3.0e-8 from the subtraction). When Q is tiny, rounding can
+            # make Q_e indefinite (F = P_f = I_2, Q with diagonal 2^-25 and off-diagonal 2^-26). An entry of Q
+            # below about eps times the matching entry of F P_f F' is lost from P_p while the others survive
+            # (P_f = I, F = diag(1, 2^-10), Q = 2^-30 I: Q_e = diag(0, 2^-30)); scalar F = 16, P_f = 1,
+            # Q = 120 eps loses all of it (P_p rounds to 256). The factorization then raises, as for the
+            # indefinite Q_e and for F = 16, or succeeds with a badly wrong variance (scalar F = 0.99, P_f = 1,
             # Q = 2^-30: Q_e = 0 and P_c = 3.2e-14, against 9.5e-10).
             # On float32 kalman_information_filter output (D = 3, F with Gaussian entries of variance 1/3, so
             # |F P_f F'| is of the order of |P_f|; 2000 trials per ratio) the median relative error was 1.1%,
             # 0.27% and 0.0038% at |Q| about 3.5, 13 and 1300 eps |P_f| (subtraction: 7.2%, 2.3%, 0.024%),
             # and the factorization failed for 1 trial in 2000 at 3.5 eps and for none from 13 eps up
             # (subtraction: 22% and 3.8%); these describe the measured systems, not a general threshold.
-            # Q_e and P_c are made symmetric by mirroring the lower triangle, which does no arithmetic on the
-            # values: in float32, 0.5 (X + X') overflows at Q = 2e38, and 0.5 X + 0.5 X' turns a variance of
-            # 2^-149 into 0
+            # Q_e and P_c are made symmetric by keeping the diagonal as computed and averaging each off-diagonal
+            # pair as 0.5 X + 0.5 X'. The diagonal needs no arithmetic: in float32, 0.5 (X + X') overflows at
+            # Q = 2e38, and halving turns a variance of 2^-149 into 0. Off the diagonal the average keeps both
+            # computed entries; copying the lower one instead made P_c indefinite in a 2-D float32 case where
+            # the average factorizes (smallest eigenvalue -2.4e-6 against 1.57e-6, exact 1.60e-6)
             I_GF = torch.eye(n_latents, device=device, dtype=P_f.dtype) - G @ F
             Q_e = P_p[:, t+1] - F @ P_f[:, t] @ F.mT
-            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ (torch.tril(Q_e) + torch.tril(Q_e, -1).mT) @ G.mT
-            P_c_chol = torch.linalg.cholesky(torch.tril(P_c) + torch.tril(P_c, -1).mT)
+            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ torch.where(eye, Q_e, 0.5 * Q_e + 0.5 * Q_e.mT) @ G.mT
+            P_c_chol = torch.linalg.cholesky(torch.where(eye, P_c, 0.5 * P_c + 0.5 * P_c.mT))
             w_t = torch.randn((n_samples, n_trials, n_latents), device=m_p.device, dtype=m_p.dtype)
             z_s[t] = m_f[:, t] + bmv(G, z_s[t+1] - m_p[:, t+1]) + bmv(P_c_chol, w_t)
 

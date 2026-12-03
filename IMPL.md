@@ -469,3 +469,92 @@ buffer.
   fitted prediction); centering at the sample means would change the
   estimator of this model, which has no offset. Corrected issue reply:
   `work/xfads_fa/rts/issue_reply_joseph_v2.md` (also 0.00028% to 0.00027%).
+
+## 2026-12-03: Codex verify 192136 of 5bfa046: diagonal kept, off-diagonal averaged; float32 claims narrowed
+
+- Codex confirmed the scalar overflow and underflow fixes, the residual-form
+  remedy and the EM-loop and eigenvalue corrections. Its findings, each
+  reproduced here (coin-collectors-analysis `work/xfads_fa/rts/`:
+  `codex192136_cases.py`, `out/codex192136_cases_before.txt` at 5bfa046 and
+  `out/codex192136_cases.txt` after):
+  - the mirror is a regression. Float32, two bins, Q_0 = I, k = 0,
+    F = [[0.7, 0.3], [0.5, 0.8]], Q = diag(2^-20, 0.35), K_0 = 100 v v'
+    (v = (12, 5)), K_1 = I: the exact smallest eigenvalue of P_c is 1.600e-6,
+    both averages give 1.565e-6, and the mirror gives -2.44e-6 and raises,
+    alone and batched with a well-conditioned trial (67cc41a samples);
+  - "along a null direction of F z_{t+1} says nothing" ignores correlations
+    in P_f: F = diag(1, 0), Q = 1e-6 I and P_f with unit diagonal and
+    correlation 0.999 give P_c[1,1] = 0.001999998; uncorrelated P_f = I
+    gives diag(q / (1 + q), 1);
+  - Q is lost per entry: P_f = I, F = diag(1, 2^-10), Q = 2^-30 I gives
+    Q_e = diag(0, 2^-30) through the filter;
+  - Q_e can carry a second rounding: scalar F = 1, Q_0 = 0.38, Q = 1.8 gives
+    -8.94e-8 from the addition and -2.98e-8 from the subtraction (P_p / F P_f
+    F' = 5.7). With Q = 1e-3 (ratio 1.003) the subtraction is exact. Over the
+    200 precision configurations (90,000 entries of Q_e) every entry met the
+    Sterbenz condition (same sign, within a factor of 2) and was exact: the
+    30,000 diagonal entries, where Q <= (F P_f F')_ii, and the 60,000
+    off-diagonal ones, where Q = 0 and Q_e is exactly 0 (the filter forms
+    P_p = F P_f F' + Q with no later symmetrization);
+  - the M-step example needs its zero lag covariance: with 0.5, Q = 1.
+- Symmetrization (decided by the coordinating agent):
+  `torch.where(eye, X, 0.5 * X + 0.5 * X.mT)` for Q_e and P_c, `eye` a
+  boolean identity made once per call. The diagonal is untouched, so the
+  scalar 2e38 and 2^-149 cases stay fixed; off the diagonal it equals
+  67cc41a's form, so outside the subnormal range it is that form bit for bit.
+  - Against 67cc41a on the 202 inputs of `sym_bitwise.py`: every output
+    equal bit for bit (the one configuration that raises does so in both).
+    Against 5bfa046: the draws differ in 179 of 201 calls, by at most
+    2.98e-6 (`out/sym_bitwise_192136.txt`).
+  - `precision_e2e.py` (Joseph column now the where-form): output identical
+    to 5bfa046's and 67cc41a's; the table stands.
+  - Workshop, all 8 runs: the branch runs are equal bit for bit to 39d3929's
+    (67cc41a's sampler) and differ from 5bfa046's samples by at most 4.8e-7;
+    main runs unchanged; both comparison logs identical to 5bfa046's
+    (`out/pt_diff_192136.txt`).
+  - Randomized float32 stress (`stress_sym.py`, `out/stress_sym.txt`), the
+    four forms on the same filter output against the float64 conditional
+    covariance; errors over the trials where all four factorize (Frobenius
+    relative; own metric = max |eig(P_ref^-1 P) - 1|):
+
+    | inputs | trials | fails half / avg / mirror / where | Frobenius median, p90 | own metric median, p90 |
+    |---|---|---|---|---|
+    | precision_e2e, D = 3 | 10,000 | 1 / 1 / 1 / 1 | 3.11e-4, 0.0139 (all four) | 1.25e-3, 0.0644 (all four) |
+    | ill-conditioned, D = 2 | 9,980 | 565 / 565 / 667 / 565 | 2.02e-5, 6.67e-3 (mirror 2.01e-5, 6.67e-3) | 4.69e-3, 0.995 (mirror 5.35e-3, 0.992) |
+    | ill-conditioned, D = 3 | 10,000 | 926 / 926 / 1,168 / 926 | 2.13e-5, 2.31e-3 (mirror 2.16e-5, 2.32e-3) | 0.0257, 0.998 (mirror 0.0308, 0.998) |
+
+    The ill-conditioned systems: F with Gaussian entries of variance 1/D,
+    process variances 10^U(-9, 0), initial variances 10^U(-1, 1), first
+    observation precision 1 or 2 rank-one terms c v v' with c = 10^U(0, 5),
+    second A A' / D; 500 configurations of 20 trials each (one 2-D
+    configuration skipped: its float32 filter failed). The where-form fails
+    exactly where both averages fail. It fails where the mirror does not in
+    141 (2-D) and 268 (3-D) trials, and the reverse holds in 243 and 510.
+    In every one of the 409, some entry of Q is at most 0.71 eps times the
+    matching entry of F P_f F' (lost from P_p), and the mirror's P_c there
+    has own-metric error above 0.5 in 89% and 91% of them (medians 0.95 and
+    0.97). So the where-form does fail where another form succeeds, but
+    only where Q is already lost and the other form's covariance is mostly
+    wrong anyway. rts_smoother raised for a configuration exactly when the
+    inline where-form failed for one of its trials.
+- Code comment: no bound for singular F, P_c can stay of the order of P_f
+  through the correlations in P_f; the per-entry cutoff with Codex's
+  example; the Sterbenz statement with the F = 1 example; the symmetrization
+  and the 2-D case.
+- Tests: `test_sampler_float32_ill_conditioned_2d` (Codex's case, alone and
+  batched: finite draws, and the conditional covariance read back from the
+  draws within 10% of the float64 reference in its own metric; 0.026 alone,
+  0.015 and 0.004 batched); `test_sampler_float32_large_off_diagonal_finite`
+  (hand-built F = 0 and P_f[0] = [[3e38, 2e38], [2e38, 3e38]] in float32:
+  finite draws). The large-Q and tiny-variance scalar tests stay.
+- 47 tests pass (13 in `tests/test_rts_smoother.py`). `mutate.py` has 20
+  mutants, all caught (`out/mutate_192136.txt`): the mirror by the 2-D test;
+  `0.5 (X + X')` everywhere by large Q and large off-diagonal; `0.5 X +
+  0.5 X'` everywhere by the tiny-variance test; `0.5 (X + X')` off the
+  diagonal only by large off-diagonal; the marginal and filtered noise
+  covariances and the extra draw before w_t now also by the 2-D test.
+- PR body and the corrected issue reply (coin-collectors-analysis
+  `work/xfads_fa/rts/pr_body.md`, `issue_reply_joseph_v2.md`; 5bfa046 copies
+  in `out/*_5bfa046.md`): the null-space, per-entry and Sterbenz wording, the
+  symmetrization with the stress summary, the M-step example's zero lag,
+  the new tests and mutants.
