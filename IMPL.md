@@ -364,3 +364,27 @@ buffer.
   - symmetrizing as 0.5 (X + X'): caught by the large-Q test;
   - a NaN `log_R` gradient: caught by the SVAE test.
   The sampler-only m_p mutant is now caught by the affine test.
+
+## 2026-12-03: em_update_batch Q and R (#46 item 4)
+
+- Approved by Memming for this PR (it was in #46 but not in the first scope).
+- The docstring states the M-step first; the code then follows it:
+  - Q used `A S10` where the M-step has `A S10'` (S10 = sum E[z_t z_{t-1}']);
+  - `E_yyT` summed over the output index too, so R was built from a (p,)
+    vector broadcast across rows;
+  - the unused `E_yzT`, with the same summation error, is removed.
+- `test_em_update_batch_matches_dense_m_step` (renamed from
+  `..._statistics_match_dense`) checks A, C, Q and R against the M-step built
+  from the dense posterior to 1e-12, and Q and R for symmetry. Before the code
+  change it failed on Q (all 4 entries, up to 0.25). Both old lines are
+  caught as mutants; all 16 mutants fail at least one test (coin-collectors
+  `work/xfads_fa/rts/out/mutate_item4.txt`). 44 of 44 tests pass.
+- Workshop notebook 03 (GitHub `master_notebooks/` and the local copy), single
+  M-step from the true-parameter posterior: Q diag 0.398/0.398 before (true
+  0.03), 0.0298/0.0302 after; max |R - R_true| 2.39 before (smallest
+  eigenvalue -8.9), 0.023 after. Both equal the exact M-step. A 30-iteration
+  EM loop on `em_update_batch` failed at iteration 1 before; it now runs and
+  the log-likelihood never decreases (-64.4382 to -64.3989 from the true
+  parameters, -64.6994 to -64.4009 from Ho-Kalman). No other line of the
+  workshop comparison changed (`out/compare_gh.txt` against
+  `out/compare_gh_67cc41a.txt`, and the same for local).

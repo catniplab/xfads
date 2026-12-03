@@ -303,6 +303,18 @@ def em_update_batch(m, P, P_lag, y):
     """
     EM update for A, C, Q, R from batched smoothed statistics.
 
+    The M-step of z_t = A z_{t-1} + w_t, w_t ~ N(0, Q), y_t = C z_t + v_t, v_t ~ N(0, R). With the
+    posterior moments E[z_t z_s'] = Cov(z_t, z_s | y) + E[z_t] E[z_s]' and the sums, over trials and
+    over t = 2..T,
+        S00 = sum E[z_{t-1} z_{t-1}'],  S11 = sum E[z_t z_t'],  S10 = sum E[z_t z_{t-1}'],
+    and, over trials and over t = 1..T,
+        Szz = sum E[z_t z_t'],  Syz = sum y_t E[z_t]',  Syy = sum y_t y_t',
+    it returns
+        A = S10 S00^-1
+        C = Syz Szz^-1
+        Q = (S11 - A S10' - S10 A' + A S00 A') / (B (T-1))
+        R = (Syy - C Syz' - Syz C' + C Szz C') / (B T)
+
     Parameters
     ----------
     m : (B, T, n)
@@ -310,7 +322,7 @@ def em_update_batch(m, P, P_lag, y):
     P : (B, T, n, n)
         Smoothed covariances of latent states
     P_lag : (B, T-1, n, n)
-        Smoothed lag-one covariances
+        Smoothed lag-one covariances, P_lag[:, t] = Cov(z_{t+1}, z_t | y) as rts_smoother returns them
     y : (B, T, p)
         Observed outputs
 
@@ -344,7 +356,7 @@ def em_update_batch(m, P, P_lag, y):
     E_ztm1ztm1 = Ezzt[:, :-1]         # (B, T-1, n, n)
 
     term1 = E_ztzt.sum(dim=(0, 1))
-    term2 = A_hat @ E_ztztm1.sum(dim=(0, 1))
+    term2 = A_hat @ E_ztztm1.sum(dim=(0, 1)).T    # A S10', with S10 = sum E[z_t z_{t-1}']
     term3 = term2.T
     term4 = A_hat @ E_ztm1ztm1.sum(dim=(0, 1)) @ A_hat.T
 
@@ -352,10 +364,7 @@ def em_update_batch(m, P, P_lag, y):
 
     # --- R update ---
     # E[yt yt^T]
-    E_yyT = torch.einsum('btp,btq->bpq', y, y).sum(dim=(0, 1))  # (p, p)
-    # E[yt zt^T]
-    E_yzT = torch.einsum('btp,btn->bpn', y, m).sum(dim=0)       # (T, p, n)
-    E_yzT = E_yzT.sum(dim=0)                                    # (p, n)
+    E_yyT = torch.einsum('btp,btq->pq', y, y)                   # (p, p)
     # E[zt zt^T]
     E_zzT = Ezzt.sum(dim=(0, 1))                                # (n, n)
 

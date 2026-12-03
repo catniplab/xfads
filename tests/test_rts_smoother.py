@@ -74,18 +74,24 @@ def test_lag_one_is_cov_tp1_t():
     torch.testing.assert_close(P_tp1_t_s, cov_tp1_t, rtol=0, atol=1e-12)
 
 
-def test_em_update_batch_statistics_match_dense():
-    # A_hat = S10 S00^-1 and C_hat = Syz Szz^-1 are functions of the sufficient statistics only, so they
-    # check S10 = sum E[z_t+1 z_t'] (built from P_tp1_t_s), S00, Szz and Syz against the dense posterior
+def test_em_update_batch_matches_dense_m_step():
+    # the M-step of em_update_batch's docstring, built from the dense posterior: A and C check the statistics
+    # S10 = sum E[z_t+1 z_t'] (from P_tp1_t_s), S00, Szz and Syz; Q and R check how they are combined
     (m_f, P_f, m_p, P_p), F, y, mu, Sigma = lds()
-    A_hat, C_hat, _, _ = em_update_batch(*rts_smoother(m_p, P_p, m_f, P_f, F), y)
+    A_hat, C_hat, Q_hat, R_hat = em_update_batch(*rts_smoother(m_p, P_p, m_f, P_f, F), y)
 
     Ezz = torch.stack([Sigma[:, t, :, t] for t in range(T)], 1) + mu[..., :, None] * mu[..., None, :]
     Ez1z0 = torch.stack([Sigma[:, t + 1, :, t] for t in range(T - 1)], 1) + mu[:, 1:, :, None] * mu[:, :-1, None, :]
-    A_ref = Ez1z0.sum((0, 1)) @ torch.linalg.inv(Ezz[:, :-1].sum((0, 1)))
-    C_ref = torch.einsum('btp,btn->pn', y, mu) @ torch.linalg.inv(Ezz.sum((0, 1)))
-    torch.testing.assert_close(A_hat, A_ref, rtol=0, atol=1e-12)
-    torch.testing.assert_close(C_hat, C_ref, rtol=0, atol=1e-12)
+    S00, S11, S10, Szz = Ezz[:, :-1].sum((0, 1)), Ezz[:, 1:].sum((0, 1)), Ez1z0.sum((0, 1)), Ezz.sum((0, 1))
+    Syz, Syy = torch.einsum('btp,btn->pn', y, mu), torch.einsum('btp,btq->pq', y, y)
+    A_ref = S10 @ torch.linalg.inv(S00)
+    C_ref = Syz @ torch.linalg.inv(Szz)
+    Q_ref = (S11 - A_ref @ S10.T - S10 @ A_ref.T + A_ref @ S00 @ A_ref.T) / (B * (T - 1))
+    R_ref = (Syy - C_ref @ Syz.T - Syz @ C_ref.T + C_ref @ Szz @ C_ref.T) / (B * T)
+    for got, ref in (A_hat, A_ref), (C_hat, C_ref), (Q_hat, Q_ref), (R_hat, R_ref):
+        torch.testing.assert_close(got, ref, rtol=0, atol=1e-12)
+    for X in Q_hat, R_hat:
+        torch.testing.assert_close(X, X.T, rtol=0, atol=1e-12)
 
 
 def dense_draws(mu, Sigma, w):
