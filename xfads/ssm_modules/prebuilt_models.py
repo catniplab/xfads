@@ -85,7 +85,8 @@ def create_xfads_poisson_log_link(cfg, n_neurons_obs, train_dataloader, model_ty
                                             rank_local=cfg.rank_local, rank_backward=cfg.rank_backward,
                                             device=cfg.device)
     local_encoder = LocalEncoderLRMvn(cfg.n_latents, n_neurons_obs, cfg.n_hidden_local, cfg.n_latents, rank=cfg.rank_local,
-                                      device=cfg.device, dropout=cfg.p_local_dropout)
+                                      device=cfg.device, dropout=cfg.p_local_dropout,
+                                      obs_input=bool(getattr(cfg, 'obs_input', False)))
 
     """sequential vae"""
     if model_type == 'n':
@@ -125,7 +126,8 @@ def create_xfads_poisson_log_link_w_input(cfg, n_neurons_obs, n_inputs, train_da
                                             rank_local=cfg.rank_local, rank_backward=cfg.rank_backward,
                                             device=cfg.device)
     local_encoder = LocalEncoderLRMvn(cfg.n_latents, n_neurons_obs, cfg.n_hidden_local, cfg.n_latents, rank=cfg.rank_local,
-                                      device=cfg.device, dropout=cfg.p_local_dropout)
+                                      device=cfg.device, dropout=cfg.p_local_dropout,
+                                      obs_input=bool(getattr(cfg, 'obs_input', False)))
 
     """input encoder"""
     input_encoder = MaskedInputEncoder(n_inputs, cfg.n_latents, cfg.n_latents_read, device=cfg.device)
@@ -145,7 +147,8 @@ def create_xfads_poisson_log_link_w_input(cfg, n_neurons_obs, n_inputs, train_da
 def create_xfads_bernoulli_log_link_w_input(cfg, n_neurons_obs, n_inputs, train_dataloader, model_type='n', dynamics_type='gru'):
     H = utils.ReadoutLatentMask(cfg.n_latents, cfg.n_latents_read)
     readout_fn = nn.Sequential(H, nn.Linear(cfg.n_latents_read, n_neurons_obs, device=cfg.device))
-    readout_fn[-1].bias.data = prob_utils.estimate_poisson_rate_bias(train_dataloader, cfg.bin_sz).to(cfg.device)
+    if train_dataloader is not None:
+        readout_fn[-1].bias.data = prob_utils.estimate_poisson_rate_bias(train_dataloader, cfg.bin_sz).to(cfg.device)
     likelihood_pdf = BernoulliLikelihood(readout_fn, n_neurons_obs, device=cfg.device)
 
     """dynamics module"""
@@ -163,7 +166,8 @@ def create_xfads_bernoulli_log_link_w_input(cfg, n_neurons_obs, n_inputs, train_
                                             rank_local=cfg.rank_local, rank_backward=cfg.rank_backward,
                                             device=cfg.device)
     local_encoder = LocalEncoderLRMvn(cfg.n_latents, n_neurons_obs, cfg.n_hidden_local, cfg.n_latents, rank=cfg.rank_local,
-                                      device=cfg.device, dropout=cfg.p_local_dropout)
+                                      device=cfg.device, dropout=cfg.p_local_dropout,
+                                      obs_input=bool(getattr(cfg, 'obs_input', False)))
 
     """input encoder"""
     input_encoder = nn.Linear(n_inputs, cfg.n_latents, bias=False, device=cfg.device)

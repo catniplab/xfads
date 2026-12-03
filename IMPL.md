@@ -168,3 +168,93 @@ buffer.
   stays out of the ell and its gradient for all three likelihoods. Both fail
   on the previous code (Bernoulli only, for the second).
 - All 34 tests passed with the shared environment.
+
+## 2026-12-03: Absent neurons in the local encoder, NaN-safe rate bias (#44)
+
+- Branch `fix/missing-neuron-encoder` from main 800f63e, for issue #44
+  (gaps left by #38: #37 item 5, and the bias estimate).
+- `LocalEncoderLRMvn(..., obs_input=False)`: when True, the MLP reads
+  `[where(obs, y, 0), obs]` (2N inputs), so an absent neuron is no longer
+  an observed zero. The three factories read `obs_input` from the config
+  (`getattr`, default False), so existing configs and checkpoints are
+  unchanged. Coordinated input dropout still zeroes observed entries
+  without marking them missing; not changed here.
+- `estimate_poisson_rate_bias`: per neuron (the last axis), observed counts
+  over observed entries, as running sums across all batches. It was NaN
+  with any NaN entry, and its DataLoader branch weighed a short last batch
+  like a full one. The result keeps the old dtypes (a tensor's own, the
+  default dtype for a DataLoader) and is computed in at least float32 and
+  that dtype, so float16 sums do not overflow and a silent float16 neuron
+  gets log(1e-12), not -inf (the old code gave -inf there too). On a
+  NaN-free float32 or float64 tensor on CPU it is the old `torch.mean`
+  formula bit for bit, strided tensors included: `torch.nansum` reduces
+  the leading axes in y's own layout, as `torch.mean` did, where a
+  reshaped or masked copy is summed in another order (CUDA's mean
+  multiplies by a rounded reciprocal, so the last bit can differ there).
+  From a DataLoader it is the exact
+  count-weighted mean, which can differ in the last bit from the old mean
+  of batch means even for equal batches; a model built with a train
+  dataloader can therefore start from a bias one bit away from before (a
+  saved state restores its own). A DataLoader may now yield bare tensors,
+  batched or not (the old code took their first trial, or summed over
+  neurons). A neuron with no observed entry, no neurons (a zero-size or
+  missing last axis), or no data at all raises ValueError.
+- The Bernoulli factory estimated the bias even with no dataloader
+  (TypeError on None); it now skips it, as the Poisson factories do.
+- Tests (52 in `tests/`, all passing, torch 2.15.0 on CPU):
+  - the padding and interior-gap tests run with `obs_input` off and on;
+    the zero-gradient test runs every factory (Poisson n and c, Poisson
+    with input, Bernoulli with input) with it off and on, and checks
+    that the option reaches the encoder and that every encoder parameter
+    gets a gradient (Bernoulli counts are made binary before the gradient
+    is enabled, so a clamp cannot supply the zeros);
+  - the indicators tell an absent neuron from an observed 0 (and without
+    them the encoder cannot), keep which neuron is absent (one NaN moved
+    between two silent neurons changes the output), leave other bins
+    unaffected, and a bin with nothing observed gives no update;
+  - the bias with NaN, as a tensor and from DataLoaders of tuples, of
+    batched tensors in unequal batches and of single trials, equals
+    `torch.nanmean`; NaN-free float32 and float64, as above, and
+    transposed and sliced (`y[::2]`) float32 tensors bit for bit; float16
+    sums beyond 65504 and a partly observed silent float16 neuron stay
+    finite;
+    integer counts average in a float64 default dtype; no data, no
+    neurons and a neuron never observed raise;
+  - the Bernoulli factory without a dataloader;
+  - a default-path regression recorded at 800f63e with one seed for the
+    whole test: state_dict names and shapes, the sum of the initial
+    values, a loss on counts with missing entries, the next draw; exact.
+    The same script printed identical output at 800f63e and on the branch.
+- Mutation checks: the Bernoulli factory dropping `obs_input`, detached
+  encoder outputs, one extra RNG draw in the Poisson factory, and one
+  shared "some neuron missing" flag in place of the indicators, and a
+  reshaped or a masked copy in the bias, each fail at least one test.
+  The behavioural tests fail at 800f63e; the regression test passes there
+  by construction.
+- Review (Codex, exchange 164446): float16 overflow and a float64 bias from
+  a float64 loader (both regressions of the first version), bare-tensor
+  loaders and an empty loader (old bugs), and the test gaps (factory
+  wiring, encoder gradients, construction RNG, state_dict) were reproduced
+  and fixed. The last-bit change for equal DataLoader batches is kept and
+  documented: it is the exact mean.
+- Review (Codex, exchange 165158), all reproduced from the code and fixed:
+  a silent float16 neuron got -inf (log taken in float16); integer and
+  float16 sums were averaged in float32 even for a float64 result; the
+  per-batch sums were kept in lists until the end (memory for streamed
+  loaders); `batch_size=None` loaders summed over neurons; the bitwise
+  claim does not hold on CUDA (now stated for CPU); the Bernoulli gradient
+  check was vacuous (clamp after enabling the gradient); the indicator
+  test did not check which neuron is absent.
+- Review (Codex, exchange 165848), both reproduced and fixed: reshaping a
+  transposed tensor copied it and changed the summation order (last bit,
+  Codex's float32 example); `torch.empty(2, 3, 0)` raised RuntimeError
+  from the reshape instead of ValueError.
+- Review (Codex, exchange 170422): the masked copy was still summed in
+  another order for a slice `y[::2]` (fixed with `torch.nansum`), and a
+  0-D tensor was accepted as one neuron (now ValueError). Not changed: with
+  NaN the result moves by a rounding step between revisions, since the
+  summation order is not fixed; no claim is made there.
+- Verification (Codex, exchange 170832): no findings; NaN-free float32
+  and float64 tensors matched the 800f63e formula bit for bit in 42 more
+  layouts (transposed, sliced, permuted, expanded), and the integer,
+  float16, DataLoader and error cases matched the documentation.
