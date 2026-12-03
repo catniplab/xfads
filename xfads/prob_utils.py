@@ -68,7 +68,6 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
 
     if n_samples:
         z_s = [None] * n_time_bins
-        eye = torch.eye(n_latents, device=device, dtype=torch.bool)
         w_T = torch.randn((n_samples, n_trials, n_latents), device=m_p.device, dtype=m_p.dtype)
         z_s[-1] = m_s[-1] + bmv(torch.linalg.cholesky(P_s[-1]), w_T)
 
@@ -98,31 +97,38 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
             # Where P_c is small next to P_f, the subtraction cancels. The Joseph form does not: its terms are
             # positive semidefinite when Q is, and an error E in G changes it by E P_p E' only (no first-order
             # term). Its float32 limits: P_p holds each entry of Q only to about eps times the matching entry of
-            # F P_f F', so the relative error of P_c still grows as eps |F P_f F'| / |Q|. Q_e adds no second
-            # rounding where an entry of Q is at most the matching entry of F P_f F' or is 0: the two entries
-            # of P_p and F P_f F' are then within a factor of 2, and the subtraction is exact (Sterbenz);
-            # elsewhere it adds one rounding, at most eps/2 relative to the entry (scalar F = 1, P_f = 0.38,
-            # Q = 1.8: -8.9e-8 from the addition, -3.0e-8 from the subtraction). When Q is tiny, rounding can
-            # make Q_e indefinite (F = P_f = I_2, Q with diagonal 2^-25 and off-diagonal 2^-26). An entry of Q
-            # below about eps times the matching entry of F P_f F' is lost from P_p while the others survive
-            # (P_f = I, F = diag(1, 2^-10), Q = 2^-30 I: Q_e = diag(0, 2^-30)); scalar F = 16, P_f = 1,
-            # Q = 120 eps loses all of it (P_p rounds to 256). The factorization then raises, as for the
-            # indefinite Q_e and for F = 16, or succeeds with a badly wrong variance (scalar F = 0.99, P_f = 1,
-            # Q = 2^-30: Q_e = 0 and P_c = 3.2e-14, against 9.5e-10).
+            # F P_f F', so the relative error of P_c still grows as eps |F P_f F'| / |Q|. The subtraction in Q_e
+            # is exact (Sterbenz) on a diagonal entry with Q_ii <= (F P_f F')_ii, whose positive operands are then
+            # within a factor of 2, and on an entry where Q is 0, whose operands are equal; that is every
+            # off-diagonal entry for the diagonal Q of kalman_information_filter. Elsewhere, signed off-diagonal
+            # entries of a full Q included, it can add one rounding, at most eps/2 relative to the entry (scalar
+            # F = 1, P_f = 0.38, Q = 1.8: -8.9e-8 from the addition, -3.0e-8 from the subtraction). When Q is
+            # tiny, rounding can make Q_e indefinite (F = P_f = I_2, Q with diagonal 2^-25 and off-diagonal
+            # 2^-26). An entry of Q below about eps times the matching entry of F P_f F' is lost from P_p while
+            # the others survive (P_f = I, F = diag(1, 2^-10), Q = 2^-30 I: Q_e = diag(0, 2^-30)); scalar
+            # F = 16, P_f = 1, Q = 120 eps loses all of it (P_p rounds to 256). The factorization then raises, as
+            # for the indefinite Q_e and for F = 16, or succeeds with a badly wrong variance (scalar F = 0.99,
+            # P_f = 1, Q = 2^-30: Q_e = 0 and P_c = 3.2e-14, against 9.5e-10).
             # On float32 kalman_information_filter output (D = 3, F with Gaussian entries of variance 1/3, so
             # |F P_f F'| is of the order of |P_f|; 2000 trials per ratio) the median relative error was 1.1%,
             # 0.27% and 0.0038% at |Q| about 3.5, 13 and 1300 eps |P_f| (subtraction: 7.2%, 2.3%, 0.024%),
             # and the factorization failed for 1 trial in 2000 at 3.5 eps and for none from 13 eps up
             # (subtraction: 22% and 3.8%); these describe the measured systems, not a general threshold.
-            # Q_e and P_c are made symmetric by keeping the diagonal as computed and averaging each off-diagonal
-            # pair as 0.5 X + 0.5 X'. The diagonal needs no arithmetic: in float32, 0.5 (X + X') overflows at
-            # Q = 2e38, and halving turns a variance of 2^-149 into 0. Off the diagonal the average keeps both
-            # computed entries; copying the lower one instead made P_c indefinite in a 2-D float32 case where
-            # the average factorizes (smallest eigenvalue -2.4e-6 against 1.57e-6, exact 1.60e-6)
+            # Q_e and P_c are made symmetric by keeping every entry that equals its transpose (the diagonal
+            # included) and averaging the pairs that differ as 0.5 X + 0.5 X'. In float32, 0.5 (X + X') overflows
+            # at Q = 2e38, and halving can round: a variance of 2^-149 becomes 0, and an equal pair of
+            # -15 * 2^-149 becomes -16 * 2^-149, which made a positive definite P_c indefinite (two bins,
+            # Q_0 = Q = 2^-126 I, F = 1280 [[0, 1], [1, 3]]). Averaging a pair that differs keeps both computed
+            # entries; copying the lower one instead made P_c indefinite in a 2-D float32 case where the average
+            # factorizes (smallest eigenvalue -2.4e-6 against 1.57e-6, exact 1.60e-6). The limit: halving an
+            # entry below about 2^-125 in magnitude can round, so in the subnormal range a differing pair's
+            # average can round and the factorization can fail; outside it (all entries and their halves normal)
+            # the averaging is exact arithmetic up to the one rounding of the sum
             I_GF = torch.eye(n_latents, device=device, dtype=P_f.dtype) - G @ F
             Q_e = P_p[:, t+1] - F @ P_f[:, t] @ F.mT
-            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ torch.where(eye, Q_e, 0.5 * Q_e + 0.5 * Q_e.mT) @ G.mT
-            P_c_chol = torch.linalg.cholesky(torch.where(eye, P_c, 0.5 * P_c + 0.5 * P_c.mT))
+            Q_e = torch.where(Q_e == Q_e.mT, Q_e, 0.5 * Q_e + 0.5 * Q_e.mT)
+            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ Q_e @ G.mT
+            P_c_chol = torch.linalg.cholesky(torch.where(P_c == P_c.mT, P_c, 0.5 * P_c + 0.5 * P_c.mT))
             w_t = torch.randn((n_samples, n_trials, n_latents), device=m_p.device, dtype=m_p.dtype)
             z_s[t] = m_f[:, t] + bmv(G, z_s[t+1] - m_p[:, t+1]) + bmv(P_c_chol, w_t)
 

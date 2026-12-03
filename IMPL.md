@@ -558,3 +558,74 @@ buffer.
   in `out/*_5bfa046.md`): the null-space, per-entry and Sterbenz wording, the
   symmetrization with the stress summary, the M-step example's zero lag,
   the new tests and mutants.
+
+## 2026-12-03: Codex verify 195147 of c8b2565: equal pairs kept; subnormal limit, Sterbenz scope and stress wording corrected
+
+- Codex confirmed the 2-D fix, the scalar extremes, the null-space wording,
+  the M-step example, the eigenvalue and EM-loop findings and the precision
+  rows. Its findings, each reproduced here (coin-collectors-analysis
+  `work/xfads_fa/rts/`: `codex195147_cases.py`,
+  `out/codex195147_cases_before.txt` at c8b2565 and
+  `out/codex195147_cases.txt` after):
+  - subnormal regression: two bins, no observations, Q_0 = Q = 2^-126 I,
+    F = 1280 [[0, 1], [1, 3]] in float32. The filter recovers Q exactly; P_c
+    is already symmetric, [[51, -15], [-15, 5]] in units of 2^-149
+    (determinant 30). c8b2565 averages the equal pair to -16 (determinant
+    -1) and raises, with one and two trials; 5bfa046 samples;
+  - the stress sentence that every one of the 409 trials lost an entry of Q
+    was false: configuration 248, trial 9 (D = 3) has ratio 0.705 eps and
+    recovers that variance as 3.7253e-9, every diagonal entry nonzero.
+    Counted now: 407 of the 409 lose an entry outright (recovered as 0; all
+    141 in 2-D, 266 of 268 in 3-D); the other two recover their worst entry
+    with relative errors 0.176 and 0.805;
+  - the Sterbenz statement was too broad: F = I, P_f = [[2, 1], [1, 2]],
+    Q = [[1, -0.75], [-0.75, 1]] gives off-diagonal operands 0.25 and 1, a
+    factor 4 apart (that subtraction happens to be exact). It now covers
+    only diagonal entries with Q_ii <= (F P_f F')_ii and entries where
+    Q = 0;
+  - the float32 value 2^-126 + 2^-149 is normal, but its half is not:
+    halving it twice and adding gives 2^-126. The bit-for-bit claim now
+    requires every entry and its half to be normal.
+- Symmetrization (decided by the coordinating agent):
+  `torch.where(X == X.mT, X, 0.5 * X + 0.5 * X.mT)` for Q_e and P_c. Entries
+  equal to their transpose (the diagonal included) are kept as computed;
+  only pairs that differ are averaged. The boolean identity is gone.
+  - Against c8b2565 and 67cc41a on the 202 inputs of `sym_bitwise.py`: every
+    output equal bit for bit (`out/sym_bitwise_195147.txt`).
+  - `precision_e2e.py` (Joseph column now this form): output identical.
+  - Workshop, all 8 runs: every saved value equal bit for bit to c8b2565's;
+    both comparison logs identical (`out/pt_diff_195147.txt`).
+  - Stress (`stress_sym.py`, `out/stress_sym.txt`; c8b2565's log in
+    `out/stress_sym_c8b2565.txt`), now five forms; "eye" is c8b2565's,
+    "pairs" this commit's. Fails half / avg / mirror / eye / pairs; errors
+    over the trials where all five factorize:
+
+    | inputs | trials | fails | Frobenius median, p90 | own metric median, p90 |
+    |---|---|---|---|---|
+    | precision_e2e, D = 3 | 10,000 | 1 / 1 / 1 / 1 / 1 | 3.11e-4, 0.0139 (all five) | 1.25e-3, 0.0644 (all five) |
+    | ill-conditioned, D = 2 | 9,980 | 565 / 565 / 667 / 565 / 565 | 2.02e-5, 6.67e-3 (mirror 2.01e-5, 6.67e-3) | 4.69e-3, 0.995 (mirror 5.35e-3, 0.992) |
+    | ill-conditioned, D = 3 | 10,000 | 926 / 926 / 1,168 / 926 / 926 | 2.13e-5, 2.31e-3 (mirror 2.16e-5, 2.32e-3) | 0.0257, 0.998 (mirror 0.0308, 0.998) |
+
+    "pairs" fails exactly where "eye" and both averages fail; the 141 and
+    268 trials where it fails and the mirror factorizes are the same as for
+    "eye". rts_smoother raised exactly when the inline "pairs" form failed.
+- Code comment, PR body and the corrected issue reply: the Sterbenz scope
+  (diagonal entries with Q_ii <= (F P_f F')_ii, entries with Q = 0, which
+  is every off-diagonal entry for kalman_information_filter; one rounding
+  elsewhere, signed off-diagonal entries of a full Q included); the
+  symmetrization with the subnormal pair case; the subnormal limit, stated
+  once (halving below about 2^-125 can round, so a differing pair's average
+  can round and the factorization can fail; with all entries and their
+  halves normal the averaging is exact up to the rounding of the sum and,
+  in the PR, bit for bit 0.5 X + 0.5 X'); in the PR, the stress sentence as
+  measured (held to within tens of percent or lost; 407 of 409 lost
+  outright).
+- Tests: `test_sampler_float32_subnormal_equal_pair` (Codex's case, one and
+  two trials: finite draws). `test_sampler_float32_large_off_diagonal_finite`
+  now has an unequal pair, 2e38 and 1.9e38, since an equal pair is kept and
+  would not be averaged.
+- 48 tests pass (14 in `tests/test_rts_smoother.py`). `mutate.py` has 21
+  mutants, all caught (`out/mutate_195147.txt`): c8b2565's eye-only form by
+  the subnormal-pair test; `0.5 X + 0.5 X'` everywhere and the subtraction
+  now also by it; `0.5 (X + X')` for the differing pairs only (replacing
+  "off the diagonal only") by the large off-diagonal test.

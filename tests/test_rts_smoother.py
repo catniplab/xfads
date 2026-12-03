@@ -200,8 +200,8 @@ def test_sampler_float32_conditional_covariance_small_Q():
 
 def test_sampler_float32_large_Q_finite():
     # two scalar bins, F = 0, P_f = 1 and Q = 2e38 in float32: the filter's covariances are finite, and so must
-    # the draws be (Q_e + Q_e' overflows; the code keeps the diagonal as computed). With initial variance 2e38 as
-    # well, P_c = P_f[0] is about 2e38 too, so P_c + P_c' overflows
+    # the draws be (Q_e + Q_e' overflows; the code keeps entries equal to their transpose). With initial variance
+    # 2e38 as well, P_c = P_f[0] is about 2e38 too, so P_c + P_c' overflows
     k, K, F = torch.zeros(1, 2, 1), torch.tensor([0.0, 1.0]).reshape(1, 2, 1, 1), torch.zeros(1, 1)
     for Q_0 in 1.0, 2e38:
         m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2e38]), torch.zeros(1),
@@ -216,7 +216,7 @@ def test_sampler_float32_tiny_conditional_variance():
     # two scalar bins, no observations, F = 4096, initial variance 2^-126 and Q = 2^-125 in float32 (all normal
     # numbers): P_f[0] = 2^-126, P_p[1] = 2^-102 (1 + 2^-23), and the conditional variance of z_0 given z_1 is
     # about 2^-149, the smallest subnormal. 0.5 P_c + 0.5 P_c' rounds it to 0 and the factorization raises (the
-    # code keeps the diagonal as computed); the draws must be finite
+    # code keeps entries equal to their transpose); the draws must be finite
     k, K, F = torch.zeros(1, 2, 1), torch.zeros(1, 2, 1, 1), torch.tensor([[4096.0]])
     m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2.0 ** -125]), torch.zeros(1),
                                                    torch.tensor([2.0 ** -126]))
@@ -227,9 +227,10 @@ def test_sampler_float32_tiny_conditional_variance():
 
 
 def test_sampler_float32_large_off_diagonal_finite():
-    # hand-built float32 moments with F = 0 and a correlated P_f[0] whose off-diagonal 2e38 exceeds half the float32
-    # maximum: P_c = P_f[0], so its off-diagonal pair must be averaged without adding the two entries first
-    P_f = torch.stack([torch.tensor([[3e38, 2e38], [2e38, 3e38]]), torch.eye(2)])[None]
+    # hand-built float32 moments with F = 0 and a correlated P_f[0] whose off-diagonal pair, 2e38 and 1.9e38
+    # (unequal, as rounding leaves computed covariances), exceeds half the float32 maximum: P_c = P_f[0], so the
+    # pair must be averaged without adding the two entries first
+    P_f = torch.stack([torch.tensor([[3e38, 2e38], [1.9e38, 3e38]]), torch.eye(2)])[None]
     P_p, m = torch.eye(2).expand(1, 2, 2, 2), torch.zeros(1, 2, 2)
     torch.manual_seed(SEED)
     z_s = rts_smoother(m, P_p, m, P_f, torch.zeros(2, 2), n_samples=4)[-1]
@@ -264,6 +265,20 @@ def test_sampler_float32_ill_conditioned_2d():
         W = torch.linalg.solve_triangular(L_ref, torch.linalg.solve_triangular(L_ref, L_t.mT @ L_t, upper=False).mT,
                                           upper=False)
         assert (torch.linalg.eigvalsh(W) - 1).abs().max() < 0.1, n_trials
+
+
+def test_sampler_float32_subnormal_equal_pair():
+    # Codex 195147, float32: two bins, no observations, Q_0 = Q = 2^-126 I, F = 1280 [[0, 1], [1, 3]]; one and two
+    # trials. In units of 2^-149 the computed P_c is [[51, -15], [-15, 5]] (determinant 30), already symmetric.
+    # Halving and adding the equal pair gives -16 (determinant -1) and the factorization raises; the code keeps
+    # entries equal to their transpose, and the draws must be finite
+    F = 1280 * torch.tensor([[0.0, 1.0], [1.0, 3.0]])
+    for n_trials in 1, 2:
+        k, K, var = torch.zeros(n_trials, 2, 2), torch.zeros(n_trials, 2, 2, 2), torch.full((2,), 2.0 ** -126)
+        m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, var, torch.zeros(2), var)
+        torch.manual_seed(SEED)
+        z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=4)[-1]
+        assert torch.isfinite(z_s).all(), n_trials
 
 
 def test_sampler_float32_shapes():
