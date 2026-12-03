@@ -1,7 +1,6 @@
 """rts_smoother against the dense joint Gaussian of a small linear-Gaussian SSM: the smoothed moments,
 the lag-one covariance and what em_update_batch builds from it, the backward sampler, and the SVAE
 smoother that calls rts_smoother."""
-import pytest
 import torch
 import torch.nn as nn
 
@@ -14,15 +13,6 @@ from xfads.ssm_modules.likelihoods import GaussianLikelihood
 SEED = 20261203
 B, T, D, N = 2, 6, 2, 3  # trials, time bins, latents, observed dimensions
 F64 = torch.float64
-
-
-@pytest.fixture
-def default_float64():
-    # the sampler draws its noise in the default dtype, so float64 inputs need a float64 default
-    old = torch.get_default_dtype()
-    torch.set_default_dtype(F64)
-    yield
-    torch.set_default_dtype(old)
 
 
 def lds():
@@ -87,15 +77,19 @@ def test_em_update_batch_statistics_match_dense():
     torch.testing.assert_close(C_hat, C_ref, rtol=0, atol=1e-12)
 
 
-def test_sampler_replays_dense_backward_conditionals(default_float64):
+def test_sampler_replays_dense_backward_conditionals():
     # the draws are z_T = mu_T + chol(Cov(z_T)) w_T, then z_t = E[z_t | z_t+1] + chol(Cov(z_t | z_t+1)) w_t
-    # backward in time, with w_T, w_T-1, ..., w_1 drawn in that order; conditionals from the dense posterior
+    # backward in time, with w_T, w_T-1, ..., w_1 drawn in that order in the inputs' dtype (float64 here,
+    # under the float32 default); conditionals from the dense posterior
     (m_f, P_f, m_p, P_p), F, _, mu, Sigma = lds()
     S = 4
     torch.manual_seed(SEED)
     m_s, P_s, P_tp1_t_s, z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=S)
+    state = torch.get_rng_state()
     torch.manual_seed(SEED)
-    w = [torch.randn((S, B, D)) for _ in range(T)]
+    w = [torch.randn((S, B, D), dtype=F64) for _ in range(T)]
+    # these T draws and no others
+    assert torch.equal(torch.get_rng_state(), state)
 
     z = [None] * T
     z[-1] = mu[:, -1] + (torch.linalg.cholesky(Sigma[:, -1, :, -1]) @ w[0][..., None])[..., 0]
@@ -112,7 +106,7 @@ def test_sampler_replays_dense_backward_conditionals(default_float64):
         torch.testing.assert_close(a, b, rtol=0, atol=0)
 
 
-def test_sampler_moments_within_monte_carlo_error(default_float64):
+def test_sampler_moments_within_monte_carlo_error():
     # mean and full joint covariance of z_{1:T} (marginal, lag-one and longer lags) over 200,000 draws,
     # each entry within 5 Monte Carlo standard errors (Gaussian SE of a covariance entry). The fixed sampler's
     # largest |z| is about 4; the old one, with the marginal P_s[t] as its noise covariance, gave about 73
@@ -132,6 +126,51 @@ def test_sampler_moments_within_monte_carlo_error(default_float64):
     lag = torch.arange(T * D)[:, None] // D - torch.arange(T * D)[None, :] // D
     for name, sel in [('marginal', lag == 0), ('lag-one', lag.abs() == 1), ('longer lags', lag.abs() > 1)]:
         assert z_cov[:, sel].abs().max() < 5, name
+
+
+def test_sampler_mean_uses_supplied_prediction():
+    # with a prediction m_p[t+1] other than F m_f[t] (a dynamics offset, say) the draws follow the smoothed
+    # mean m_s, which uses m_p[t+1]: z_s - m_s depends on the noise only
+    (m_f, P_f, m_p, P_p), F, *_ = lds()
+    dev = []
+    for offset in (0.0, 0.5):
+        torch.manual_seed(SEED)
+        m_s, _, _, z_s = rts_smoother(m_p + offset, P_p, m_f, P_f, F, n_samples=4)
+        dev.append(z_s - m_s)
+    torch.testing.assert_close(dev[1], dev[0], rtol=0, atol=1e-12)
+
+
+def test_sampler_float32_conditional_covariance_small_Q():
+    # float32 filter and smoother with |Q| / |P_f| from 9.7 to 37 eps (median 17; spectral norms), so that
+    # z_0 is nearly fixed by z_1 (T = 2).
+    # Cov(z_0 | z_1, y) is read back from the draws: the draw of z_0 minus its dense conditional mean given the
+    # drawn z_1 is chol(P_c) w_0, with w_0 replayed. Against the float64 dense reference J_00^-1 (J the posterior
+    # precision of (z_0, z_1)), the median relative error over 64 trials is 0.009 for the Joseph form and
+    # 0.061 for the subtraction P_f - G P_p G' it replaced (largest 0.017 and 0.14)
+    g = torch.Generator().manual_seed(SEED)
+    n_trials, n_lat, S, eps = 64, 3, 8, torch.finfo(torch.float32).eps
+    F = 0.9 * torch.linalg.qr(torch.randn(n_lat, n_lat, generator=g, dtype=F64))[0]
+    A = torch.randn(n_trials, 2, n_lat, n_lat, generator=g, dtype=F64)
+    K = A @ A.mT / n_lat
+    k = torch.randn(n_trials, 2, n_lat, generator=g, dtype=F64)
+    Q_diag = 10 * eps * (0.5 + 1.5 * torch.rand(n_lat, generator=g, dtype=F64))
+    Q_0_diag = 0.5 + 1.5 * torch.rand(n_lat, generator=g, dtype=F64)
+    F, K, k, Q_diag, Q_0_diag = (x.float() for x in (F, K, k, Q_diag, Q_0_diag))
+    m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, Q_diag, torch.zeros(n_lat), Q_0_diag)
+    torch.manual_seed(SEED)
+    z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=S)[-1].double()
+    torch.manual_seed(SEED)
+    w_0 = [torch.randn((S, n_trials, n_lat)) for _ in range(2)][1].double()
+
+    # J_00 = Q_0^-1 + K_0 + F' Q^-1 F and J_01 = -F' Q^-1, so E[z_0 | z_1, y] = J_00^-1 (k_0 + F' Q^-1 z_1)
+    F, K, k, Q_diag, Q_0_diag = (x.double() for x in (F, K, k, Q_diag, Q_0_diag))
+    FtQi = F.T / Q_diag
+    P_c_ref = torch.linalg.inv(torch.diag(1 / Q_0_diag) + K[:, 0] + FtQi @ F)
+    noise = z_s[:, :, 0] - (P_c_ref @ (k[:, 0] + z_s[:, :, 1] @ FtQi.T)[..., None])[..., 0]
+    # noise = w_0 L' per trial with L the factor used; least squares over the S >= n_lat draws recovers L'
+    L_t = torch.linalg.lstsq(w_0.transpose(0, 1), noise.transpose(0, 1)).solution
+    err = torch.linalg.matrix_norm(L_t.mT @ L_t - P_c_ref) / torch.linalg.matrix_norm(P_c_ref)
+    assert err.median() < 0.03, err.median()
 
 
 def test_sampler_float32_shapes():
@@ -155,4 +194,6 @@ def test_svae_forward_runs():
     assert z_s.shape == (S, B, T, D)
     assert torch.isfinite(loss)
     loss.backward()
-    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    # the encoder and the dynamics are trained through the smoother's samples and its KL term
+    for name, p in [*model.local_encoder.named_parameters(), *model.dynamics_mod.named_parameters()]:
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name

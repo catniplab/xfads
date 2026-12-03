@@ -180,20 +180,26 @@ buffer.
 - Backward sampler: the noise at t has the conditional covariance
   `P_f - G P_p G'` (symmetrized), the notes' eq. sm-backcond, in place of the
   marginal `P_s[t]` (since 5ca60b0). The draws are the same in number, shape
-  and order, and still use the default dtype. Positive definiteness: the matrix
+  and order, and still use the default dtype. [superseded by the next entry:
+  the covariance is now computed in Joseph form, the mean uses `m_p[t+1]` and
+  the draws use the inputs' dtype.] Positive definiteness: the matrix
   equals (P_f^-1 + F' Q^-1 F)^-1, but without Q, which `rts_smoother` is not
   given, no form is positive definite by construction. In float32, on random
   LDSs, every equivalent form (`P_f - G P_p G'`, `P_f - W'W` with
   `W = chol(P_p)^-1 F P_f`, `(I - G F) P_f`) failed the Cholesky factorization at
   the same point: 1% of steps when Q is 3e-7 to 1e-6 of P_f, a third at 1e-7 to
-  3e-7. Main factorized `P_s[t]`, which is larger, so it ran there, but drew
+  3e-7. [superseded: Codex 180750 found the forms fail on different steps and
+  in different numbers, and the subtraction is silently wrong where it does
+  factorize; Q can be recovered as `P_p - F P_f F'`. Measurements in the next
+  entry.] Main factorized `P_s[t]`, which is larger, so it ran there, but drew
   from the wrong distribution.
 - `SVAE.smooth_1_to_T`: `m, P, _ = rts_smoother(...)`. It raised ValueError on
   every forward pass since dba01fc; nothing in the repo constructs `SVAE`.
 - Not changed here: `em_update_batch` (#46 item 4). Its Q update uses `A S10` in
   place of `A S10'` (S10 = sum E[z_t z_{t-1}']), and its `E_yyT` sums over the
-  neuron axis, so R is a broadcast (p,) vector, not symmetric, not positive
-  definite. A and C are exact. There is no describing document for these
+  neuron axis, so `E_yyT` is a broadcast (p,) vector and the returned
+  `R_hat`, shape (p, p), is neither symmetric nor positive definite (corrected
+  after Codex 180750). A and C are exact. There is no describing document for these
   formulas, so the change waits for Memming's decision.
 - Tests (`tests/test_rts_smoother.py`; the dense joint Gaussian of a small LDS
   with weak Gaussian observations, float64, seed 20261203):
@@ -214,12 +220,13 @@ buffer.
   `G P_s[t+1]` (the untransposed covariance); main's sampler (`P_s[t]`); `P_f[t]`
   as the noise covariance; one extra RNG draw per step; main's two-value unpacking.
 - Workshop check (latent_dynamics_workshop, read only; its pinned xfads d5ccf5d
-  differs from 800f63e only in `bits_per_spike`). Notebooks 02 and 03 (GitHub
+  differs from 800f63e within `prob_utils.py` only in `bits_per_spike`; 14
+  files differ repository-wide). Notebooks 02 and 03 (GitHub
   main 2b7e8ef, `master_notebooks/`, seed 20270714) run unmodified against
   800f63e and this branch:
   - means, covariances and the R^2 bars are identical;
   - drawn trajectories: spread around the smoothed mean,
-    E|z - m_s|^2 / tr P_s, 1.92 -> 1.00 (02), 1.5-1.6 -> 1.00 (03, all three
+    E|z - m_s|^2 / tr P_s, 1.92 -> 1.00 (02), 1.5-1.6 -> 0.99-1.00 (03, all three
     systems; 1.13 -> 1.00 for Ho-Kalman with seed 1234); mean squared step
     0.318 -> 0.259 in 02 (posterior 0.259, truth 0.258);
   - notebook 03's single EM step: eig(A) 0.928 +/- 0.366i (modulus 0.998) ->
@@ -228,4 +235,74 @@ buffer.
     positive definite) stay wrong through `em_update_batch` item 4;
   - an EM loop (not in the notebooks): with `em_update_batch` it fails at the
     second E-step before and after this change; with this change and an exact
-    M-step, 30 iterations increase the log-likelihood at every step.
+    M-step, the log-likelihood did not decrease by more than 1e-9 at any of 30
+    iterations: -64.4382 -> -64.3989 nats per bin from the true parameters,
+    -64.6994 -> -64.4009 from Ho-Kalman (fitted and scored on the same data).
+
+## 2026-12-03: Codex review 180750 of 57b3beb: sampler covariance in Joseph form, supplied m_p, draws in the inputs' dtype
+
+- Findings accepted by the coordinating agent (item 4 still waits for Memming):
+  the float32 subtraction `P_f - G P_p G'` can be silently wrong, and the PR
+  text's "this version raises instead" was false; the sampler mean used
+  `F m_f[t]`, not the supplied `m_p[t+1]`; T = 1 raises at `torch.stack`
+  (inherited from main, not fixed here, listed in the PR); the replay test did
+  not check the generator state after the call, and the SVAE test skipped
+  missing gradients; the PR overstated the demo notebook's sameness, the
+  identity-system spread (0.990) and the EM result; two statements in the entry
+  above (corrected there).
+- Conditional covariance in Joseph form with Q recovered from the inputs, no
+  signature change: `Q_e = sym(P_p[t+1] - F P_f F')`,
+  `P_c = sym((I - G F) P_f (I - G F)' + G Q_e G')`. For the exact gain
+  `G P_p = P_f F'`, so `G F P_f = P_f F' G' = G P_p G'` and the expansion equals
+  `P_f - G P_p G'` (in the code comment). No float64 upcast (MPS has none).
+- End to end on `kalman_information_filter` output (CPU, float32 and float64,
+  shapes 1x5x2 to 333x50x2 and 16x20x8; `work/xfads_fa/rts/bitwise_mp.py` in
+  coin-collectors-analysis): `m_p[:, t+1]` equals `bmv(F, m_f[:, t])` bit for
+  bit, and `F @ P_f[:, t] @ F.mT` recomputed from the stacked `P_f` equals the
+  filter's `F @ P_f[t-1] @ F.T` bit for bit, so `Q_e` differs from Q only by the
+  rounding of the sum that formed `P_p` (max |Q_e - Q| 2.6e-8 at Q about 0.03
+  in float32, 5.6e-17 in float64). Not checked on CUDA or MPS.
+- Remaining float32 limit, `precision_e2e.py` (float32 filter output, D = 3,
+  T = 2, 40 configurations x 50 trials per row, against the float64 filter's
+  `(P_f^-1 + F' Q^-1 F)^-1` on the same inputs; median and 90th-percentile
+  relative Frobenius error; trials whose Cholesky fails, of 2,000):
+
+  | norm(Q)/norm(P_f), median | subtraction | Joseph form |
+  |---|---|---|
+  | 3.5 eps | 0.072, 0.25; 441 | 0.0114, 0.0346; 1 |
+  | 13 eps | 0.023, 0.091; 76 | 0.00267, 0.0109; 0 |
+  | 120 eps | 0.00275, 0.00855; 5 | 0.000337, 0.00115; 0 |
+  | 1,300 eps | 0.000243, 0.00106; 0 | 3.82e-5, 1.53e-4; 0 |
+  | 12,500 eps | 1.78e-5, 6.9e-5; 0 | 2.75e-6, 9.8e-6; 0 |
+
+  The coordinator's synthetic version (`precision_limit3.py`, full random Q,
+  symmetrized `P_p`) gave 4-5x lower medians for the Joseph form and not-PD
+  shares 0.026 against 0.444 at 3 eps, 0 against 0.243 at 10 eps.
+- Sampler mean `m_f + G (z_{t+1} - m_p[t+1])`, as the smoothed mean. Noise in
+  `m_p.dtype` in both `randn` calls; same number, shape and order. Float64
+  inputs under a float32 default raised on main ("expected scalar type Double
+  but found Float") and now run.
+- Tests: the replay test compares `torch.get_rng_state()` after the call with
+  the state after exactly the replayed draws, and replays float64 draws under
+  the float32 default (the `default_float64` fixture is gone); the SVAE test
+  asserts a non-None, finite gradient for every encoder and dynamics
+  parameter; new `test_sampler_mean_uses_supplied_prediction` (z_s - m_s does
+  not change when m_p is offset by 0.5); new
+  `test_sampler_float32_conditional_covariance_small_Q` (float32 filter and
+  smoother, T = 2, D = 3, 64 trials, norm(Q)/norm(P_f) 9.7 to 37 eps; the
+  covariance is read back from the replayed draws by least squares and
+  compared with the float64 dense `J_00^-1`; median relative error 0.009 for
+  the Joseph form, 0.061 for the subtraction; tolerance 0.03). The Monte Carlo
+  test's largest |z| is still 3.9. All 43 tests in `tests/` pass.
+- Mutation checks (`mutate.py`), the tests that fail for each: main's lag-one
+  term and `G P_s[t+1]`: lag-one and em_update_batch tests; `P_s[t]` and
+  `P_f[t]` as noise covariance: replay, Monte Carlo, float32 small Q; extra
+  draw before `w_t`: replay, float32 small Q; extra draw after the trajectory
+  (Codex): replay; the subtraction: float32 small Q; `F m_f[t]` as mean:
+  `m_p` offset; noise in the default dtype: replay, Monte Carlo, `m_p` offset;
+  SVAE two-value unpacking and SVAE samples and KL detached (Codex):
+  `test_svae_forward_runs`.
+- Workshop rerun (all 8 runs): the new samples differ from 57b3beb's by at
+  most 7.2e-7 (float32, |z| up to 5.3); means and lag-one covariances are
+  equal bit for bit; every number in the comparison is unchanged at the
+  printed precision.
