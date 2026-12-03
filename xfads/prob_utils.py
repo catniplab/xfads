@@ -104,8 +104,9 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
             # entries of a full Q included, it can add one rounding, at most eps/2 relative to the entry (scalar
             # F = 1, P_f = 0.38, Q = 1.8: -8.9e-8 from the addition, -3.0e-8 from the subtraction). When Q is
             # tiny, rounding can make Q_e indefinite (F = P_f = I_2, Q with diagonal 2^-25 and off-diagonal
-            # 2^-26). An entry of Q below about eps times the matching entry of F P_f F' is lost from P_p while
-            # the others survive (P_f = I, F = diag(1, 2^-10), Q = 2^-30 I: Q_e = diag(0, 2^-30)); scalar
+            # 2^-26). An entry of Q below about eps times the matching entry of F P_f F' keeps at most a rounded
+            # remnant in P_p and is often lost outright, depending on where the addition rounds, while the
+            # others survive (P_f = I, F = diag(1, 2^-10), Q = 2^-30 I: Q_e = diag(0, 2^-30)); scalar
             # F = 16, P_f = 1, Q = 120 eps loses all of it (P_p rounds to 256). The factorization then raises, as
             # for the indefinite Q_e and for F = 16, or succeeds with a badly wrong variance (scalar F = 0.99,
             # P_f = 1, Q = 2^-30: Q_e = 0 and P_c = 3.2e-14, against 9.5e-10).
