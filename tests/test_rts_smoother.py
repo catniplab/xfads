@@ -200,10 +200,27 @@ def test_sampler_float32_conditional_covariance_small_Q():
 
 def test_sampler_float32_large_Q_finite():
     # two scalar bins, F = 0, P_f = 1 and Q = 2e38 in float32: the filter's covariances are finite, and so must
-    # the draws be (Q_e + Q_e' overflows; the code halves each term before adding)
+    # the draws be (Q_e + Q_e' overflows; the code mirrors the lower triangle instead). With initial variance
+    # 2e38 as well, P_c = P_f[0] is about 2e38 too, so P_c + P_c' overflows
     k, K, F = torch.zeros(1, 2, 1), torch.tensor([0.0, 1.0]).reshape(1, 2, 1, 1), torch.zeros(1, 1)
-    m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2e38]), torch.zeros(1), torch.ones(1))
-    assert torch.equal(P_f, torch.ones(1, 2, 1, 1)) and torch.isfinite(P_p).all()
+    for Q_0 in 1.0, 2e38:
+        m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2e38]), torch.zeros(1),
+                                                       torch.tensor([Q_0]))
+        assert torch.isfinite(P_f).all() and P_f[0, 1, 0, 0] == 1 and torch.isfinite(P_p).all()
+        torch.manual_seed(SEED)
+        z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=4)[-1]
+        assert torch.isfinite(z_s).all(), Q_0
+
+
+def test_sampler_float32_tiny_conditional_variance():
+    # two scalar bins, no observations, F = 4096, initial variance 2^-126 and Q = 2^-125 in float32 (all normal
+    # numbers): P_f[0] = 2^-126, P_p[1] = 2^-102 (1 + 2^-23), and the conditional variance of z_0 given z_1 is
+    # about 2^-149, the smallest subnormal. 0.5 P_c + 0.5 P_c' rounds it to 0 and the factorization raises; the
+    # draws must be finite
+    k, K, F = torch.zeros(1, 2, 1), torch.zeros(1, 2, 1, 1), torch.tensor([[4096.0]])
+    m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2.0 ** -125]), torch.zeros(1),
+                                                   torch.tensor([2.0 ** -126]))
+    assert P_f[0, 0, 0, 0] == 2.0 ** -126 and P_p[0, 1, 0, 0] == 2.0 ** -102 * (1 + 2.0 ** -23)
     torch.manual_seed(SEED)
     z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=4)[-1]
     assert torch.isfinite(z_s).all()

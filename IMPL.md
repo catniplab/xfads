@@ -381,10 +381,91 @@ buffer.
   `work/xfads_fa/rts/out/mutate_item4.txt`). 44 of 44 tests pass.
 - Workshop notebook 03 (GitHub `master_notebooks/` and the local copy), single
   M-step from the true-parameter posterior: Q diag 0.398/0.398 before (true
-  0.03), 0.0298/0.0302 after; max |R - R_true| 2.39 before (smallest
-  eigenvalue -8.9), 0.023 after. Both equal the exact M-step. A 30-iteration
+  0.03), 0.0298/0.0302 after; max |R - R_true| 2.39 before (R asymmetric;
+  the smallest eigenvalue of its symmetric part -8.9, its eigenvalue with
+  the smallest real part -4.8), 0.023 after. Both agree with a separate
+  float64 M-step to the displayed precision (largest entrywise difference
+  6.6e-6, in R; corrected by Codex verify 185834). A 30-iteration
   EM loop on `em_update_batch` failed at iteration 1 before; it now runs and
   the log-likelihood never decreases (-64.4382 to -64.3989 from the true
   parameters, -64.6994 to -64.4009 from Ho-Kalman). No other line of the
   workshop comparison changed (`out/compare_gh.txt` against
   `out/compare_gh_67cc41a.txt`, and the same for local).
+
+## 2026-12-03: Codex verify 185834 of 67cc41a and 39d3929: mirrored symmetrization, float32 limits restated, M-step cancellation disclosed
+
+- Codex confirmed item 4 and the resolved 183422 findings. Its new findings,
+  each reproduced here (coin-collectors-analysis `work/xfads_fa/rts/`:
+  `codex185834_cases.py`, `codex185834_mstep.py`, `out/codex185834_cases.txt`):
+  - underflow regression from 67cc41a: two scalar bins, no observations,
+    F = 4096, initial variance 2^-126, Q = 2^-125 (float32, all normal
+    numbers). The conditional variance is 2^-149; `0.5 X + 0.5 X'` makes it
+    0 and Cholesky raises. 787742a returned finite draws;
+  - Q lost from `P_p` can also pass silently: scalar F = 0.99, P_f = 1,
+    Q = 2^-30 gives `Q_e` = 0, and rts_smoother factorizes 3.20e-14
+    (captured at the call, also on filter output) against the exact 9.50e-10;
+  - "P_c of order Q / |F|^2" needs a condition on F: P_f = I,
+    F = diag(1, 0), Q = q I gives P_c = diag(q / (1 + q), 1);
+  - `em_update_batch` in float32 (means 4096, variances 1, zero lag
+    covariance, y = (4096, +/-1)): Q = 0 and R[0,0] = 0, against 2 and 1 in
+    float64. The same M-step in residual form gives 2 and 1 in float32;
+  - main's R in notebook 03's single M-step is asymmetric (max |R - R'|
+    2.29): its eigenvalue with the smallest real part is -4.7957, and -8.9431
+    is the smallest eigenvalue of its symmetric part (local copy: -5.6190
+    and -5.6203);
+  - the branch's saved M-step agrees with the float64 M-step to the
+    displayed precision, not exactly: largest entrywise difference 6.64e-6,
+    in R (local copy 7.75e-6);
+  - `workshop_compare.py`'s "main rts + em_update_batch" used the branch's
+    `em_update_batch`.
+- `Q_e` and `P_c` are made symmetric by mirroring the lower triangle,
+  `torch.tril(X) + torch.tril(X, -1).mT`, which adds only zeros: no value is
+  rounded, and nothing can overflow or underflow.
+  - Against 67cc41a on the 202 inputs of `sym_bitwise.py` (the tests' LDS in
+    float64 and float32, the 200 precision configurations): m_s, P_s and
+    P_tp1_t_s are equal bit for bit; the draws differ in 179 of the 201 calls
+    that run, by at most 2.98e-6 (7.0e-7 of the largest |z| in that call);
+    the one configuration that raises does so in both. The same against
+    787742a (`out/sym_bitwise_185834.txt`).
+  - `precision_e2e.py` (Joseph column now mirrored): every printed number is
+    unchanged, so the table stands.
+  - Workshop, all 8 runs: only the branch's samples change, by at most
+    4.8e-7 (float32, |z| up to 5.3); every other saved value is equal bit for
+    bit, and the main runs entirely (`out/pt_diff_185834.txt`). Every number
+    in the comparison is unchanged at the printed precision.
+- Code comment: for invertible F, P_c <= F^-1 Q F^-T, so |P_c| <=
+  |Q| / sigma_min(F)^2, while along a null direction of F P_c stays of the
+  order of P_f; when Q is lost from `P_p` the factorization raises or gives a
+  badly wrong variance (the F = 0.99 example); the mirror and why;
+  "halving is exact" removed.
+- Tests: `test_sampler_float32_tiny_conditional_variance` (Codex's underflow
+  case: finite draws, and the filter's P_f[0] and P_p[1] as stated);
+  `test_sampler_float32_large_Q_finite` adds initial variance 2e38, so that
+  `P_c` is about 2e38 too.
+- 45 tests pass (11 in `tests/test_rts_smoother.py`). `mutate.py` has 18
+  mutants, all caught (`out/mutate_185834.txt`): `0.5 X + 0.5 X'` (67cc41a)
+  by the tiny-variance test; `0.5 (X + X')` (787742a) and `P_c` alone as
+  `0.5 (X + X')` by the large-Q test; the subtraction now also by the
+  tiny-variance test.
+- `workshop_compare.py` labels the EM-loop variants by the smoother and the
+  M-step they use: main's or the branch's `rts_smoother`, with main's or the
+  branch's `em_update_batch` or the reference float64 M-step (six variants,
+  all-main among them). The PR's EM-loop sentences and their logs:
+  - all-main fails at the second E-step: current `main rts + main M-step`,
+    and archived `compare_*_67cc41a.txt` `main rts + em_update_batch` (all
+    main at 67cc41a);
+  - the branch never decreases the log-likelihood (-64.4382 to -64.3989,
+    -64.6994 to -64.4009): current `branch rts + branch M-step`;
+  - main's smoother with the corrected M-step fails within two iterations:
+    current `main rts + branch M-step` (iteration 2 only for the local
+    Ho-Kalman start);
+  - the branch's smoother with main's M-step fails at the second E-step:
+    current `branch rts + main M-step`, and archived `fix rts +
+    em_update_batch`.
+- PR body (coin-collectors-analysis `work/xfads_fa/rts/pr_body.md`): the
+  wording above, the -8.9 attribution, "agree to the displayed precision",
+  and the `em_update_batch` float32 cancellation under "Not changed here".
+  The remedy is named as the residual form (each statistic centered at its
+  fitted prediction); centering at the sample means would change the
+  estimator of this model, which has no offset. Corrected issue reply:
+  `work/xfads_fa/rts/issue_reply_joseph_v2.md` (also 0.00028% to 0.00027%).
