@@ -84,22 +84,29 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
         if n_samples:
             # backward draw from p(z_t | z_{t+1}, y_{1:T}) = p(z_t | z_{t+1}, y_{1:t}): mean
             # m_f + G (z_{t+1} - m_p[t+1]) (the supplied prediction, as in m_s), covariance
-            # P_c = P_f - G P_p G' = (P_f^-1 + F' Q^-1 F)^-1 (the conditional, not the marginal P_s[t]).
-            # P_c is computed in Joseph form with Q recovered from the inputs, Q_e = P_p[t+1] - F P_f F':
+            # P_c = P_f - G P_p G' = (P_f^-1 + F' Q^-1 F)^-1, the conditional (the marginal P_s[t] equals it
+            # only when F = 0). P_c is computed in Joseph form with Q recovered from the inputs,
+            # Q_e = P_p[t+1] - F P_f F':
             #   P_c = (I - G F) P_f (I - G F)' + G Q_e G'.
             # For the exact gain G P_p = P_f F', so G F P_f = P_f F' G' = G P_p G' and the expansion
-            # P_f - G F P_f - P_f F' G' + G (F P_f F' + Q_e) G' equals P_f - G P_p G'. The subtraction
-            # cancels when Q << P_f (z_t nearly fixed by z_{t+1}) and can lose positive definiteness; the
-            # Joseph form is a sum of positive semidefinite terms and is first-order insensitive to errors in G.
-            # Q_e carries the rounding of P_p, so the float32 relative error of P_c still grows as eps |P_f| / |Q|.
-            # On float32 kalman_information_filter output (D = 3, 2000 trials per ratio) the median relative error
-            # was 1.1%, 0.27% and 0.0038% at |Q| about 3.5, 13 and 1300 eps |P_f| (subtraction: 7.2%, 2.3%,
-            # 0.024%), and the Cholesky factorization failed for 1 trial in 2000 at 3.5 eps and for none from
-            # 13 eps up (subtraction: 22% and 3.8%)
+            # P_f - G F P_f - P_f F' G' + G (F P_f F' + Q_e) G' equals P_f - G P_p G'. When Q is small next to
+            # F P_f F' (the term the filter adds it to), z_t is nearly fixed by z_{t+1}, P_c is of order
+            # Q / |F|^2, and the subtraction cancels. The Joseph form does not: its terms are positive
+            # semidefinite when Q is, and an error E in G changes it by E P_p E' only (no first-order term).
+            # Its float32 limits: P_p holds Q only to about eps |F P_f F'|, so the relative error of P_c still
+            # grows as eps |F P_f F'| / |Q|. When Q is tiny, rounding can make Q_e indefinite (F = P_f = I_2,
+            # Q with diagonal 2^-25 and off-diagonal 2^-26); when Q is below about eps |F P_f F'| it is lost
+            # from P_p (scalar F = 16, P_f = 1, Q = 120 eps: P_p rounds to 256); the factorization then raises.
+            # On float32 kalman_information_filter output (D = 3, F with Gaussian entries of variance 1/3, so
+            # |F P_f F'| is of the order of |P_f|; 2000 trials per ratio) the median relative error was 1.1%,
+            # 0.27% and 0.0038% at |Q| about 3.5, 13 and 1300 eps |P_f| (subtraction: 7.2%, 2.3%, 0.024%),
+            # and the factorization failed for 1 trial in 2000 at 3.5 eps and for none from 13 eps up
+            # (subtraction: 22% and 3.8%); these describe the measured systems, not a general threshold.
+            # Symmetrized as 0.5 X + 0.5 X': halving is exact above the subnormal range, and X + X' can overflow
             I_GF = torch.eye(n_latents, device=device, dtype=P_f.dtype) - G @ F
             Q_e = P_p[:, t+1] - F @ P_f[:, t] @ F.mT
-            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ (0.5 * (Q_e + Q_e.mT)) @ G.mT
-            P_c_chol = torch.linalg.cholesky(0.5 * (P_c + P_c.mT))
+            P_c = I_GF @ P_f[:, t] @ I_GF.mT + G @ (0.5 * Q_e + 0.5 * Q_e.mT) @ G.mT
+            P_c_chol = torch.linalg.cholesky(0.5 * P_c + 0.5 * P_c.mT)
             w_t = torch.randn((n_samples, n_trials, n_latents), device=m_p.device, dtype=m_p.dtype)
             z_s[t] = m_f[:, t] + bmv(G, z_s[t+1] - m_p[:, t+1]) + bmv(P_c_chol, w_t)
 

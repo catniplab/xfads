@@ -306,3 +306,61 @@ buffer.
   most 7.2e-7 (float32, |z| up to 5.3); means and lag-one covariances are
   equal bit for bit; every number in the comparison is unchanged at the
   printed precision.
+
+## 2026-12-03: Codex verify 183422 of 787742a: overflow-safe symmetrization, float32 limits stated, affine and gradient tests
+
+- Codex reproduced the precision table and all 11 mutants. Findings accepted by
+  the coordinating agent, each reproduced here (`codex183422_cases.py` in
+  coin-collectors-analysis `work/xfads_fa/rts/`):
+  - `0.5 * (X + X')` overflows: two scalar bins, F = 0, P_f = 1, Q = 2e38 in
+    float32 give finite filter output but Cholesky raises (57b3beb returned
+    finite samples);
+  - positivity was overstated: `Q_e` is recovered by subtraction and can be
+    indefinite when Q is tiny (F = P_f = I_2, Q with diagonal 2^-25 and
+    off-diagonal 2^-26: `Q_e` has eigenvalues -2^-26 and 2^-26; raises);
+  - the scaling is eps |F P_f F'| / |Q|, not eps |P_f| / |Q|: scalar F = 16,
+    P_f = 1, Q = 120 eps gives `P_p` = 256 exactly and the sampler raises
+    (exact conditional variance 5.59e-8). The table's ratios hold for F with
+    Gaussian entries of variance 1/3 and are not a general threshold;
+  - main's `P_s[t]` equals the conditional covariance when F = 0;
+  - the m_p-offset test compared draws with the code's own m_s, so ignoring
+    m_p in both recursions passed it;
+  - the SVAE test no longer checked finiteness of likelihood gradients
+    (a NaN `log_R` gradient passed);
+  - `bitwise_mp.py` compared rounded sums, which distinct products can pass;
+  - `precision_limit3.py` called float64 subtraction on float32 inputs the
+    best possible result, though the Joseph form beat it.
+- Symmetrization is `0.5 X + 0.5 X'` for `Q_e` and `P_c`. Outputs are bit for
+  bit those of 787742a on the tests' inputs and on all 200 precision
+  configurations (`sym_bitwise.py`; the one configuration that raises does so
+  in both); the precision rows are identical.
+- Code comment and PR body: the positivity statement (terms positive
+  semidefinite when Q is; `Q_e` can be indefinite), the first-order statement
+  (an error E in G changes P_c by E P_p E'), the eps |F P_f F'| / |Q| scaling
+  with P_c of order Q / |F|^2, both float32 failure examples, the variance-1/3
+  qualification of the measured ratios, and that main's `P_s[t]` is right only
+  for F = 0.
+- Tests:
+  - `lds(u)` takes an affine offset: the filter runs on z_t - d_t (d_0 = 0,
+    d_{t+1} = F d_t + u; information k_t - K_t d_t) and its means are shifted
+    back, so m_p[t+1] = F m_f[t] + u. The dense reference uses
+    h = k + (prior precision)(prior mean). For u = None, d = 0 and the filter
+    output is unchanged.
+  - `test_affine_transition_matches_dense` replaces the m_p-offset test:
+    m_s and the replayed draws against the dense posterior of the affine
+    model, to 1e-12. The replay construction is now the helper `dense_draws`,
+    shared with the replay test.
+  - `test_sampler_float32_large_Q_finite`: Codex's overflow case, finite
+    draws.
+  - SVAE: encoder and dynamics parameters must have gradients, and every
+    gradient that exists must be finite.
+- `bitwise_mp.py` now captures the filter's `F P_f F'` as it is passed to
+  the addition of Q (a TorchFunctionMode). It equals the smoother's
+  recomputation bit for bit at every step, five shapes, float32 and float64
+  (`out/bitwise_mp.txt`). `precision_limit3.py` docstring corrected.
+- 44 tests pass (10 in `tests/test_rts_smoother.py`). `mutate.py` has 14
+  mutants, all caught. The three new ones:
+  - ignoring m_p in both recursions: caught by the affine test;
+  - symmetrizing as 0.5 (X + X'): caught by the large-Q test;
+  - a NaN `log_R` gradient: caught by the SVAE test.
+  The sampler-only m_p mutant is now caught by the affine test.

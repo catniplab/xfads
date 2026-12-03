@@ -15,10 +15,12 @@ B, T, D, N = 2, 6, 2, 3  # trials, time bins, latents, observed dimensions
 F64 = torch.float64
 
 
-def lds():
-    """Filter output and the dense posterior of a small LDS with Gaussian observations y = C z + noise.
-    The posterior precision of z_{1:T} is the prior's block-tridiagonal precision plus C' R^-1 C in each
-    diagonal block; Sigma[b, t, :, s, :] = Cov(z_t, z_s | y_{1:T}) for trial b."""
+def lds(u=None):
+    """Filter output and the dense posterior of a small LDS with Gaussian observations y = C z + noise, and
+    the transition z_t+1 = F z_t + u + w when an offset u is given. The posterior precision of z_{1:T} is the
+    prior's block-tridiagonal precision plus C' R^-1 C in each diagonal block, and the precision-weighted
+    posterior mean is k plus the prior precision times the prior mean;
+    Sigma[b, t, :, s, :] = Cov(z_t, z_s | y_{1:T}) for trial b."""
     g = torch.Generator().manual_seed(SEED)
     F = 0.6 * torch.randn(D, D, generator=g, dtype=F64)
     # weak observations, so that the backward conditional of z_t given z_t+1 differs clearly from its marginal
@@ -29,20 +31,29 @@ def lds():
     y = torch.randn(B, T, N, generator=g, dtype=F64)
     k = (y / R_diag) @ C
     K = ((C.T / R_diag) @ C).expand(B, T, D, D)
-    filt = kalman_information_filter(k, K, F, Q_diag, m_0, Q_0_diag)
+    # the offset's part d_t of the prior mean: d_0 = 0, d_t+1 = F d_t + u. kalman_information_filter has no input
+    # term, so it filters z_t - d_t (information k_t - K_t d_t) and its means are shifted back by d_t, which gives
+    # m_p[t+1] = F m_f[t] + u
+    d = torch.zeros(T, D, dtype=F64)
+    for t in range(T - 1):
+        d[t + 1] = F @ d[t] + (0 if u is None else u)
+    m_f, P_f, m_p, P_p = kalman_information_filter(k - (K @ d[:, :, None])[..., 0], K, F, Q_diag, m_0, Q_0_diag)
+    filt = m_f + d, P_f, m_p + d, P_p
 
     Qi, Q0i = torch.diag(1 / Q_diag), torch.diag(1 / Q_0_diag)
-    J = torch.zeros(T * D, T * D, dtype=F64)
+    J = torch.zeros(T * D, T * D, dtype=F64)  # prior precision
     for t in range(T):
         s = slice(t * D, (t + 1) * D)
-        J[s, s] += K[0, t] + (Q0i if t == 0 else Qi)
+        J[s, s] += Q0i if t == 0 else Qi
         if t < T - 1:
             n = slice((t + 1) * D, (t + 2) * D)
             J[s, s] += F.T @ Qi @ F
             J[s, n] -= F.T @ Qi
             J[n, s] -= Qi @ F
-    h = k.reshape(B, T * D).clone()
+    # the prior mean is F^t m_0 + d_t, and the prior precision times F^t m_0 is Q_0^-1 m_0 in the first block
+    h = k.reshape(B, T * D) + J @ d.reshape(-1)
     h[:, :D] += Q0i @ m_0
+    J += torch.block_diag(*K[0])
     Sigma = torch.linalg.inv(J)
     mu = (h @ Sigma).reshape(B, T, D)
     Sigma = Sigma.reshape(T, D, T, D).expand(B, T, D, T, D)
@@ -77,6 +88,19 @@ def test_em_update_batch_statistics_match_dense():
     torch.testing.assert_close(C_hat, C_ref, rtol=0, atol=1e-12)
 
 
+def dense_draws(mu, Sigma, w):
+    """Backward draws from the dense posterior: z_T = mu_T + chol(Cov(z_T)) w[0], then
+    z_t = E[z_t | z_t+1] + chol(Cov(z_t | z_t+1)) w[i] for t = T-1, ..., 1 and i = 1, ..., T-1."""
+    z = [None] * T
+    z[-1] = mu[:, -1] + (torch.linalg.cholesky(Sigma[:, -1, :, -1]) @ w[0][..., None])[..., 0]
+    for i, t in enumerate(range(T - 2, -1, -1), start=1):
+        gain = Sigma[:, t, :, t + 1] @ torch.linalg.inv(Sigma[:, t + 1, :, t + 1])
+        cond = Sigma[:, t, :, t] - gain @ Sigma[:, t + 1, :, t]
+        z[t] = (mu[:, t] + (gain @ (z[t + 1] - mu[:, t + 1])[..., None])[..., 0]
+                + (torch.linalg.cholesky(cond) @ w[i][..., None])[..., 0])
+    return torch.stack(z, -2)
+
+
 def test_sampler_replays_dense_backward_conditionals():
     # the draws are z_T = mu_T + chol(Cov(z_T)) w_T, then z_t = E[z_t | z_t+1] + chol(Cov(z_t | z_t+1)) w_t
     # backward in time, with w_T, w_T-1, ..., w_1 drawn in that order in the inputs' dtype (float64 here,
@@ -90,16 +114,8 @@ def test_sampler_replays_dense_backward_conditionals():
     w = [torch.randn((S, B, D), dtype=F64) for _ in range(T)]
     # these T draws and no others
     assert torch.equal(torch.get_rng_state(), state)
-
-    z = [None] * T
-    z[-1] = mu[:, -1] + (torch.linalg.cholesky(Sigma[:, -1, :, -1]) @ w[0][..., None])[..., 0]
-    for i, t in enumerate(range(T - 2, -1, -1), start=1):
-        gain = Sigma[:, t, :, t + 1] @ torch.linalg.inv(Sigma[:, t + 1, :, t + 1])
-        cond = Sigma[:, t, :, t] - gain @ Sigma[:, t + 1, :, t]
-        z[t] = (mu[:, t] + (gain @ (z[t + 1] - mu[:, t + 1])[..., None])[..., 0]
-                + (torch.linalg.cholesky(cond) @ w[i][..., None])[..., 0])
     assert z_s.shape == (S, B, T, D)
-    torch.testing.assert_close(z_s, torch.stack(z, -2), rtol=0, atol=1e-12)
+    torch.testing.assert_close(z_s, dense_draws(mu, Sigma, w), rtol=0, atol=1e-12)
 
     # sampling leaves the moments unchanged
     for a, b in zip((m_s, P_s, P_tp1_t_s), rts_smoother(m_p, P_p, m_f, P_f, F)):
@@ -128,16 +144,19 @@ def test_sampler_moments_within_monte_carlo_error():
         assert z_cov[:, sel].abs().max() < 5, name
 
 
-def test_sampler_mean_uses_supplied_prediction():
-    # with a prediction m_p[t+1] other than F m_f[t] (a dynamics offset, say) the draws follow the smoothed
-    # mean m_s, which uses m_p[t+1]: z_s - m_s depends on the noise only
-    (m_f, P_f, m_p, P_p), F, *_ = lds()
-    dev = []
-    for offset in (0.0, 0.5):
-        torch.manual_seed(SEED)
-        m_s, _, _, z_s = rts_smoother(m_p + offset, P_p, m_f, P_f, F, n_samples=4)
-        dev.append(z_s - m_s)
-    torch.testing.assert_close(dev[1], dev[0], rtol=0, atol=1e-12)
+def test_affine_transition_matches_dense():
+    # z_t+1 = F z_t + u + w, so the supplied prediction m_p[t+1] = F m_f[t] + u is not F m_f[t]: the smoothed
+    # means and the replayed draws must match the dense posterior of the affine model
+    u = torch.tensor([1.0, -0.5], dtype=F64)
+    (m_f, P_f, m_p, P_p), F, _, mu, Sigma = lds(u)
+    torch.testing.assert_close(m_p[:, 1:], m_f[:, :-1] @ F.T + u, rtol=0, atol=1e-12)
+    S = 4
+    torch.manual_seed(SEED)
+    m_s, _, _, z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=S)
+    torch.manual_seed(SEED)
+    w = [torch.randn((S, B, D), dtype=F64) for _ in range(T)]
+    torch.testing.assert_close(m_s, mu, rtol=0, atol=1e-12)
+    torch.testing.assert_close(z_s, dense_draws(mu, Sigma, w), rtol=0, atol=1e-12)
 
 
 def test_sampler_float32_conditional_covariance_small_Q():
@@ -173,6 +192,17 @@ def test_sampler_float32_conditional_covariance_small_Q():
     assert err.median() < 0.03, err.median()
 
 
+def test_sampler_float32_large_Q_finite():
+    # two scalar bins, F = 0, P_f = 1 and Q = 2e38 in float32: the filter's covariances are finite, and so must
+    # the draws be (Q_e + Q_e' overflows; the code halves each term before adding)
+    k, K, F = torch.zeros(1, 2, 1), torch.tensor([0.0, 1.0]).reshape(1, 2, 1, 1), torch.zeros(1, 1)
+    m_f, P_f, m_p, P_p = kalman_information_filter(k, K, F, torch.tensor([2e38]), torch.zeros(1), torch.ones(1))
+    assert torch.equal(P_f, torch.ones(1, 2, 1, 1)) and torch.isfinite(P_p).all()
+    torch.manual_seed(SEED)
+    z_s = rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=4)[-1]
+    assert torch.isfinite(z_s).all()
+
+
 def test_sampler_float32_shapes():
     (m_f, P_f, m_p, P_p), F, *_ = lds()
     args = [x.float() for x in (m_p, P_p, m_f, P_f, F)]
@@ -194,6 +224,9 @@ def test_svae_forward_runs():
     assert z_s.shape == (S, B, T, D)
     assert torch.isfinite(loss)
     loss.backward()
-    # the encoder and the dynamics are trained through the smoother's samples and its KL term
+    # the encoder and the dynamics are trained through the smoother's samples and its KL term; every gradient
+    # that exists (the likelihood's log_R and readout included) is finite
     for name, p in [*model.local_encoder.named_parameters(), *model.dynamics_mod.named_parameters()]:
-        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+        assert p.grad is not None, name
+    for name, p in model.named_parameters():
+        assert p.grad is None or torch.isfinite(p.grad).all(), name
