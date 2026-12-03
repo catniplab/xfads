@@ -168,3 +168,64 @@ buffer.
   stays out of the ell and its gradient for all three likelihoods. Both fail
   on the previous code (Bernoulli only, for the second).
 - All 34 tests passed with the shared environment.
+
+## 2026-12-03: rts_smoother lag-one covariance and backward sampler, SVAE unpacking (#46)
+
+- Branch `fix/rts-smoother` from main 800f63e, for issue #46 items 1-3.
+- Lag-one term: `P_tp1_t_s[t] = P_s[t+1] G'`, which is Cov(z_{t+1}, z_t | y_{1:T}),
+  the quantity `em_update_batch` reads (it adds the outer product of the means
+  itself). It was `G P_s[t+1] + (m_s[t+1] - m_p[t+1]) m_s[t]'` (dba01fc), which
+  matches no moment. The workshop notes' eq. sm-cross, `P_{t,t+1}^s = J_t P_{t+1}^s`,
+  is its transpose.
+- Backward sampler: the noise at t has the conditional covariance
+  `P_f - G P_p G'` (symmetrized), the notes' eq. sm-backcond, in place of the
+  marginal `P_s[t]` (since 5ca60b0). The draws are the same in number, shape
+  and order, and still use the default dtype. Positive definiteness: the matrix
+  equals (P_f^-1 + F' Q^-1 F)^-1, but without Q, which `rts_smoother` is not
+  given, no form is positive definite by construction. In float32, on random
+  LDSs, every equivalent form (`P_f - G P_p G'`, `P_f - W'W` with
+  `W = chol(P_p)^-1 F P_f`, `(I - G F) P_f`) failed the Cholesky factorization at
+  the same point: 1% of steps when Q is 3e-7 to 1e-6 of P_f, a third at 1e-7 to
+  3e-7. Main factorized `P_s[t]`, which is larger, so it ran there, but drew
+  from the wrong distribution.
+- `SVAE.smooth_1_to_T`: `m, P, _ = rts_smoother(...)`. It raised ValueError on
+  every forward pass since dba01fc; nothing in the repo constructs `SVAE`.
+- Not changed here: `em_update_batch` (#46 item 4). Its Q update uses `A S10` in
+  place of `A S10'` (S10 = sum E[z_t z_{t-1}']), and its `E_yyT` sums over the
+  neuron axis, so R is a broadcast (p,) vector, not symmetric, not positive
+  definite. A and C are exact. There is no describing document for these
+  formulas, so the change waits for Memming's decision.
+- Tests (`tests/test_rts_smoother.py`; the dense joint Gaussian of a small LDS
+  with weak Gaussian observations, float64, seed 20261203):
+  - smoothed means and covariances, and the lag-one term against
+    Cov(z_{t+1}, z_t), to 1e-12;
+  - `em_update_batch`'s A and C, which are functions of the sufficient statistics
+    only, against the dense M-step, to 1e-12;
+  - the sampler replays the dense backward conditionals draw for draw from the
+    same seed (this checks the conditional covariance and the RNG order), and
+    sampling leaves the moments unchanged;
+  - 200,000 draws: mean and the full joint covariance (marginal, lag-one, longer
+    lags) within 5 Monte Carlo standard errors; the largest |z| is about 4 with
+    the fix and about 73 / 28 / 11 with main's sampler;
+  - float32 inputs give float32 outputs of the same shapes;
+  - `SVAE` forward and backward run, with finite loss and gradients.
+  All 41 tests in `tests/` pass (34 + 7), torch 2.15.0 on CPU.
+- Mutation checks, each failing at least one new test: main's lag-one term;
+  `G P_s[t+1]` (the untransposed covariance); main's sampler (`P_s[t]`); `P_f[t]`
+  as the noise covariance; one extra RNG draw per step; main's two-value unpacking.
+- Workshop check (latent_dynamics_workshop, read only; its pinned xfads d5ccf5d
+  differs from 800f63e only in `bits_per_spike`). Notebooks 02 and 03 (GitHub
+  main 2b7e8ef, `master_notebooks/`, seed 20270714) run unmodified against
+  800f63e and this branch:
+  - means, covariances and the R^2 bars are identical;
+  - drawn trajectories: spread around the smoothed mean,
+    E|z - m_s|^2 / tr P_s, 1.92 -> 1.00 (02), 1.5-1.6 -> 1.00 (03, all three
+    systems; 1.13 -> 1.00 for Ho-Kalman with seed 1234); mean squared step
+    0.318 -> 0.259 in 02 (posterior 0.259, truth 0.258);
+  - notebook 03's single EM step: eig(A) 0.928 +/- 0.366i (modulus 0.998) ->
+    0.895 +/- 0.371i (0.969), true 0.896 +/- 0.371i (0.970); with seed 1234 the
+    modulus was 1.003. C unchanged. Q (0.35 -> 0.40, true 0.03) and R (not
+    positive definite) stay wrong through `em_update_batch` item 4;
+  - an EM loop (not in the notebooks): with `em_update_batch` it fails at the
+    second E-step before and after this change; with this change and an exact
+    M-step, 30 iterations increase the log-likelihood at every step.

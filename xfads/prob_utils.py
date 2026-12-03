@@ -77,12 +77,20 @@ def rts_smoother(m_p, P_p, m_f, P_f, F, n_samples=None):
 
         m_s[t] = m_f[:, t] + bmv(G, m_s[t+1] - m_p[:, t+1])
         P_s[t] = P_f[:, t] + G @ (P_s[t+1] - P_p[:, t+1]) @ G.mT
-        P_tp1_t_s[t] = G @ P_s[t+1] + bop(m_s[t+1] - m_p[:, t+1], m_s[t])
+        # lag-one covariance Cov(z_{t+1}, z_t | y_{1:T}) = P_s[t+1] G', the transpose of
+        # Cov(z_t, z_{t+1} | y_{1:T}) = G P_s[t+1]; em_update_batch adds the outer product of the means
+        P_tp1_t_s[t] = P_s[t+1] @ G.mT
 
         if n_samples:
-            P_s_chol = torch.linalg.cholesky(P_s[t])
+            # backward draw from p(z_t | z_{t+1}, y_{1:T}) = p(z_t | z_{t+1}, y_{1:t}): mean
+            # m_f + G (z_{t+1} - F m_f), covariance P_f - G P_p G' (the conditional, not the marginal P_s[t]).
+            # It equals (P_f^-1 + F' Q^-1 F)^-1, positive definite whenever P_f and Q are; symmetrized against
+            # rounding. Without Q no form is positive definite by construction: in float32 the Cholesky
+            # factorization starts to fail when Q falls below about 1e-6 of P_f (z_t fixed by z_{t+1})
+            P_c = P_f[:, t] - G @ P_p[:, t+1] @ G.mT
+            P_c_chol = torch.linalg.cholesky(0.5 * (P_c + P_c.mT))
             w_t = torch.randn((n_samples, n_trials, n_latents), device=m_p.device)
-            z_s[t] = m_f[:, t] + bmv(G, z_s[t+1] - bmv(F, m_f[:, t])) + bmv(P_s_chol, w_t)
+            z_s[t] = m_f[:, t] + bmv(G, z_s[t+1] - bmv(F, m_f[:, t])) + bmv(P_c_chol, w_t)
 
     m_s = torch.stack(m_s, dim=1)
     P_s = torch.stack(P_s, dim=1)

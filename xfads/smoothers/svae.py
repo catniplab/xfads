@@ -63,7 +63,7 @@ class SVAE(nn.Module):
         m_0 = self.initial_c_pdf.m_0
 
         m_f, P_f, m_p, P_p = prob_utils.kalman_information_filter(k_y, K_y @ K_y.mT, F, Q_diag, m_0, Q_0_diag)
-        m, P = prob_utils.rts_smoother(m_p, P_p, m_f, P_f, F)
+        m, P, _ = prob_utils.rts_smoother(m_p, P_p, m_f, P_f, F)
 
         kl = self._get_kl(m, m_f, m_p, P, P_p, k_y, K_y)
         z_s = m + bmv(torch.linalg.cholesky(P), torch.randn((n_samples, n_trials, n_time_bins, m.shape[-1]), device=m.device))
