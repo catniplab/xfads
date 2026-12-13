@@ -4,25 +4,33 @@ import torch.nn.functional as Fn
 
 
 class LocalEncoderLRMvn(nn.Module):
-    def __init__(self, n_latents_read, input_size, hidden_size, n_latents, rank, device='cpu', dropout=0.0):
+    def __init__(self, n_latents_read, input_size, hidden_size, n_latents, rank, device='cpu', dropout=0.0,
+                 obs_input=False):
         super(LocalEncoderLRMvn, self).__init__()
         self.device = device
+        # obs_input: the MLP also reads one observed indicator per entry of y, so an absent neuron (NaN) is not
+        # read as an observed zero (#44); its first layer then takes 2 * input_size
+        self.obs_input = obs_input
 
         self.rank = rank
         self.n_latents = n_latents
         self.n_latents_read = n_latents_read
         self.n_latents_unread = n_latents - n_latents_read
 
-        self.mlp = nn.Sequential(nn.Linear(input_size, hidden_size, device=device),
+        self.mlp = nn.Sequential(nn.Linear(2 * input_size if obs_input else input_size, hidden_size, device=device),
                                  nn.SiLU(),
                                  nn.Dropout(dropout),
                                  # nn.Linear(hidden_size, (rank + 1) * n_latents, device=device)).to(device)
                                  nn.Linear(hidden_size, (rank + 1) * n_latents_read, device=device)).to(device)
 
     def forward(self, y):
-        # missing entries of y are NaN: the MLP sees them as 0, and a bin with nothing observed gives no update
+        # missing entries of y are NaN: the MLP sees them as 0 (with obs_input, also the indicators that tell
+        # them from observed zeros), and a bin with nothing observed gives no update
         obs = ~y.isnan()
-        h_log_J = obs.any(-1, keepdim=True) * self.mlp(torch.where(obs, y, 0.))
+        x = torch.where(obs, y, 0.)
+        if self.obs_input:
+            x = torch.cat([x, obs.to(x.dtype)], dim=-1)
+        h_log_J = obs.any(-1, keepdim=True) * self.mlp(x)
         # h = h_log_J[..., :self.n_latents]
         h = h_log_J[..., :self.n_latents_read]
         # L_vec = h_log_J[..., self.n_latents:]
