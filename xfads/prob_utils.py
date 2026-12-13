@@ -7,25 +7,39 @@ from xfads.linalg_utils import bip, bop, bmv, bqp, chol_bmv_solve
 
 
 def estimate_poisson_rate_bias(y, time_delta):
+    """Per neuron (the last axis), log(mean count / time_delta) over its observed entries: NaN marks a missing
+    entry and is skipped, and a DataLoader's batches weigh by their observed entries (#44). A DataLoader may yield
+    tensors or tuples whose first element is y. A neuron with no observed entry, no neurons, or no data at all
+    raises ValueError. The result has y's floating dtype for a tensor, and the default dtype for a DataLoader, as
+    before; it is computed in at least float32 and that dtype."""
     if isinstance(y, torch.Tensor):
-        bias_hat = torch.log(torch.mean(y, dim=[0, 1]) / time_delta + 1e-12)
-
+        batches = [y]
+        dtype = y.dtype if y.is_floating_point() else torch.get_default_dtype()
     elif isinstance(y, torch.utils.data.DataLoader):
-        n_batch = 0
-
-        for dx, y_mb in enumerate(y):
-            if dx == 0:
-                full_batch_mean = torch.zeros(y_mb[0].shape[-1], device=y_mb[0].device)
-
-            full_batch_mean += torch.mean(y_mb[0], dim=[0, 1])
-            n_batch += 1
-
-        full_batch_mean /= n_batch
-        bias_hat = torch.log(full_batch_mean / time_delta + 1e-12)
+        batches = (y_mb if isinstance(y_mb, torch.Tensor) else y_mb[0] for y_mb in y)
+        dtype = torch.get_default_dtype()
     else:
         raise TypeError('pass in tensor or dataloader')
 
-    return bias_hat
+    total = n_obs = None
+    for y_b in batches:
+        if y_b.dim() == 0 or y_b.shape[-1] == 0:
+            raise ValueError('no neurons')
+        y_b = y_b if y_b.dim() > 1 else y_b[None]
+        dims = tuple(range(y_b.dim() - 1))
+        # float16 sums overflow at 65504, and 1e-12 below is 0 in float16 (a silent neuron would get -inf)
+        acc = torch.promote_types(torch.promote_types(y_b.dtype, torch.float32), dtype)
+        # nansum reduces y in its own layout, as torch.mean did, so a NaN-free tensor gives the old value bit for
+        # bit; a reshaped or masked copy can be laid out densely and summed in another order (a slice y[::2])
+        t_b, n_b = torch.nansum(y_b, dim=dims, dtype=acc), (~y_b.isnan()).sum(dim=dims)
+        total, n_obs = (t_b, n_b) if total is None else (total + t_b, n_obs + n_b)
+    if total is None:
+        raise ValueError('no data')
+
+    if (n_obs == 0).any():
+        raise ValueError(f'no observed entry for neurons {torch.nonzero(n_obs == 0).flatten().tolist()}')
+
+    return torch.log(total / n_obs / time_delta + 1e-12).to(dtype)
 
 
 def bits_per_spike(preds, targets):
